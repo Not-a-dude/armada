@@ -6,6 +6,11 @@ on:
       - main
       - staging
   workflow_dispatch:
+    inputs:
+      build_disk:
+        description: "Build the flashable disk image after publishing the container"
+        type: boolean
+        default: true
 
 env:
   ARMADA_CANONICAL_IMAGE: "ghcr.io/armada-os/armada"
@@ -297,9 +302,10 @@ jobs:
     name: Disk image
     needs: build_push
     if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.build_disk) && (
       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging') &&
       needs.build_push.outputs.channel != '' ||
-      github.repository != 'armada-os/armada'
+      github.repository != 'armada-os/armada')
     permissions:
       contents: read
       packages: read
