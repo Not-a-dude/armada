@@ -89,6 +89,7 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
   RGBA8 output for gradient and noise inputs.
 - `patches/0039-vulkan-specialize-common-raster-state.patch`
   source: armada
-  notes: Specializes packed filter and CTM-presence state for one/two-layer
-  generic raster pipelines. Both values are part of the pipeline cache key.
-  Larger stacks retain UBO-driven filters and all CTMs. Preserves LUTs and FP32.
+  notes: Specializes packed filters and CTM presence in the generic raster FS,
+  and full-coverage masks in the fast FS, for one to three layers. Both values
+  are part of the pipeline cache key. Larger stacks keep UBO-driven state.
+  Preserves LUTs, color arithmetic and coordinate precision.
