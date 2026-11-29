@@ -1,0 +1,202 @@
+From: Armada <noreply@armada>
+Subject: [PATCH] vulkan: specialize common raster filters and identity CTMs
+
+Specialize the existing packed filter state and CTM-presence mask for one or
+two raster layers. Preserve all LUT sampling and arithmetic, keep nonidentity
+CTMs, and use the UBO-driven generic path for larger stacks. Include both
+values in pipeline equality/hash so variants cannot alias.
+
+---
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -1138,9 +1138,9 @@
+ 	return ret;
+ }
+ 
+-VkPipeline CVulkanDevice::compilePipeline(uint32_t layerCount, uint32_t ycbcrMask, ShaderType type, uint32_t blur_layer_count, uint32_t composite_debug, uint32_t colorspace_mask, uint32_t output_eotf, bool itm_enable, VkFormat raster_format)
+-{
+-	const std::array<VkSpecializationMapEntry, 7> specializationEntries = {{
++VkPipeline CVulkanDevice::compilePipeline(uint32_t layerCount, uint32_t ycbcrMask, ShaderType type, uint32_t blur_layer_count, uint32_t composite_debug, uint32_t colorspace_mask, uint32_t output_eotf, bool itm_enable, VkFormat raster_format, uint32_t raster_filter, uint32_t raster_ctm_mask)
++{
++	const std::array<VkSpecializationMapEntry, 9> specializationEntries = {{
+ 		{
+ 			.constantID = 0,
+ 			.offset     = sizeof(uint32_t) * 0,
+@@ -1178,6 +1178,8 @@
+ 			.offset     = sizeof(uint32_t) * 6,
+ 			.size       = sizeof(uint32_t)
+ 		},
++		{ .constantID = 8, .offset = sizeof(uint32_t) * 7, .size = sizeof(uint32_t) },
++		{ .constantID = 9, .offset = sizeof(uint32_t) * 8, .size = sizeof(uint32_t) },
+ 	}};
+ 
+ 	struct {
+@@ -1188,6 +1190,8 @@
+ 		uint32_t colorspace_mask;
+ 		uint32_t output_eotf;
+ 		uint32_t itm_enable;
++		uint32_t raster_filter;
++		uint32_t raster_ctm_mask;
+ 	} specializationData = {
+ 		.layerCount   = layerCount,
+ 		.ycbcrMask    = ycbcrMask,
+@@ -1196,6 +1200,8 @@
+ 		.colorspace_mask = colorspace_mask,
+ 		.output_eotf = output_eotf,
+ 		.itm_enable = itm_enable,
++		.raster_filter = raster_filter,
++		.raster_ctm_mask = raster_ctm_mask,
+ 	};
+ 
+ 	VkSpecializationInfo specializationInfo = {
+@@ -1374,18 +1380,18 @@
+ 
+ extern bool g_bSteamIsActiveWindow;
+ 
+-VkPipeline CVulkanDevice::pipeline(ShaderType type, uint32_t layerCount, uint32_t ycbcrMask, uint32_t blur_layers, uint32_t colorspace_mask, uint32_t output_eotf, bool itm_enable, VkFormat raster_format)
++VkPipeline CVulkanDevice::pipeline(ShaderType type, uint32_t layerCount, uint32_t ycbcrMask, uint32_t blur_layers, uint32_t colorspace_mask, uint32_t output_eotf, bool itm_enable, VkFormat raster_format, uint32_t raster_filter, uint32_t raster_ctm_mask)
+ {
+ 	uint32_t effective_debug = g_uCompositeDebug;
+ 	if ( g_bSteamIsActiveWindow )
+ 		effective_debug &= ~(CompositeDebugFlag::Heatmap | CompositeDebugFlag::Heatmap_MSWCG | CompositeDebugFlag::Heatmap_Hard);
+ 
+ 	std::lock_guard<std::mutex> lock(m_pipelineMutex);
+-	PipelineInfo_t key = {type, layerCount, ycbcrMask, blur_layers, effective_debug, colorspace_mask, output_eotf, itm_enable, raster_format};
++	PipelineInfo_t key = {type, layerCount, ycbcrMask, blur_layers, effective_debug, colorspace_mask, output_eotf, itm_enable, raster_format, raster_filter, raster_ctm_mask};
+ 	auto search = m_pipelineMap.find(key);
+ 	if (search == m_pipelineMap.end())
+ 	{
+-		VkPipeline result = compilePipeline(layerCount, ycbcrMask, type, blur_layers, effective_debug, colorspace_mask, output_eotf, itm_enable, raster_format);
++		VkPipeline result = compilePipeline(layerCount, ycbcrMask, type, blur_layers, effective_debug, colorspace_mask, output_eotf, itm_enable, raster_format, raster_filter, raster_ctm_mask);
+ 		m_pipelineMap[key] = result;
+ 		return result;
+ 	}
+@@ -4951,15 +4957,15 @@
+ 			( bNoLuts || bHoistColorMgmt );
+ 		const ShaderType fsType = bCanUseFastFs ? SHADER_TYPE_BLIT_FAST_FS : SHADER_TYPE_BLIT_FS;
+ 		cmdBuffer->setLut3DLinear( bCanUseFastFs && !bNoLuts );
+-		cmdBuffer->bindGraphicsPipeline( g_device.pipeline(fsType, frameInfo->layers.count(), frameInfo->ycbcrMask(), 0u, frameInfo->colorspaceMask(), outputTF, false, eAttachmentFormat ));
+-		bind_all_layers(cmdBuffer.get(), frameInfo);
+-		cmdBuffer->bindTarget(compositeImage);
+ 		uint32_t uClipMask = 0;
++		uint32_t uCtmMask = 0;
+ 		const uint32_t uLogicalW = ( uOutputRotation & 1u ) ? compositeImage->height() : compositeImage->width();
+ 		const uint32_t uLogicalH = ( uOutputRotation & 1u ) ? compositeImage->width() : compositeImage->height();
+ 		for ( int i = 0; i < frameInfo->layers.count() && i < 8; i++ )
+ 		{
+ 			const FrameInfo_t::Layer_t &layer = frameInfo->layers.get( i );
++			if ( layer.ctm != nullptr )
++				uCtmMask |= 1u << i;
+ 			const float x0 = ( 0.0f + layer.offset.x + 0.5f ) * layer.scale.x;
+ 			const float y0 = ( 0.0f + layer.offset.y + 0.5f ) * layer.scale.y;
+ 			const float x1 = ( float( uLogicalW - 1u ) + layer.offset.x + 0.5f ) * layer.scale.x;
+@@ -4970,7 +4976,14 @@
+ 		const uint32_t uHoistFlag = bCanUseFastFs
+ 			? ( !bNoLuts ? 1u : 0u )
+ 			: ( bHoistColorMgmt ? 1u : 0u );
+-		cmdBuffer->uploadConstants<BlitPushData_t>(frameInfo, uOutputRotation, compositeImage->width(), compositeImage->height(), uHoistFlag | uClipMask);
++		const BlitPushData_t constants( frameInfo, uOutputRotation, compositeImage->width(), compositeImage->height(), uHoistFlag | uClipMask );
++		// Bound variants to the common one/two-layer case; larger stacks stay generic.
++		const bool bSpecialize = fsType == SHADER_TYPE_BLIT_FS && frameInfo->layers.count() <= 2;
++		cmdBuffer->bindGraphicsPipeline( g_device.pipeline(fsType, frameInfo->layers.count(), frameInfo->ycbcrMask(), 0u, frameInfo->colorspaceMask(), outputTF, false, eAttachmentFormat,
++			bSpecialize ? constants.u_shaderFilter : 0, bSpecialize ? uCtmMask : UINT32_MAX ));
++		bind_all_layers(cmdBuffer.get(), frameInfo);
++		cmdBuffer->bindTarget(compositeImage);
++		cmdBuffer->uploadConstants<BlitPushData_t>(constants);
+ 
+ 		cmdBuffer->drawFullscreen();
+ 	}
+--- a/src/rendervulkan.hpp
++++ b/src/rendervulkan.hpp
+@@ -701,6 +701,8 @@
+ 
+ 	// Colour attachment view format for raster pipelines, VK_FORMAT_UNDEFINED for compute.
+ 	VkFormat rasterFormat = VK_FORMAT_UNDEFINED;
++	uint32_t rasterFilter = 0;
++	uint32_t rasterCtmMask = UINT32_MAX;
+ 
+ 	bool operator==(const PipelineInfo_t& o) const {
+ 		return
+@@ -712,7 +714,9 @@
+ 		colorspaceMask == o.colorspaceMask &&
+ 		outputEOTF == o.outputEOTF &&
+ 		itmEnable == o.itmEnable &&
+-		rasterFormat == o.rasterFormat;
++		rasterFormat == o.rasterFormat &&
++		rasterFilter == o.rasterFilter &&
++		rasterCtmMask == o.rasterCtmMask;
+ 	}
+ };
+ 
+@@ -737,6 +741,8 @@
+ 			hash = hash_combine(hash, k.outputEOTF);
+ 			hash = hash_combine(hash, k.itmEnable);
+ 			hash = hash_combine(hash, uint32_t(k.rasterFormat));
++			hash = hash_combine(hash, k.rasterFilter);
++			hash = hash_combine(hash, k.rasterCtmMask);
+ 			return hash;
+ 		}
+ 	};
+@@ -871,7 +877,7 @@
+ 	bool BInit(VkInstance instance, VkSurfaceKHR surface);
+ 
+ 	VkSampler sampler(SamplerState key);
+-	VkPipeline pipeline(ShaderType type, uint32_t layerCount = 1, uint32_t ycbcrMask = 0, uint32_t blur_layers = 0, uint32_t colorspace_mask = 0, uint32_t output_eotf = EOTF_Gamma22, bool itm_enable = false, VkFormat raster_format = VK_FORMAT_UNDEFINED);
++	VkPipeline pipeline(ShaderType type, uint32_t layerCount = 1, uint32_t ycbcrMask = 0, uint32_t blur_layers = 0, uint32_t colorspace_mask = 0, uint32_t output_eotf = EOTF_Gamma22, bool itm_enable = false, VkFormat raster_format = VK_FORMAT_UNDEFINED, uint32_t raster_filter = 0, uint32_t raster_ctm_mask = UINT32_MAX);
+ 	int32_t findMemoryType( VkMemoryPropertyFlags properties, uint32_t requiredTypeBits );
+ 	std::unique_ptr<CVulkanCmdBuffer> commandBuffer();
+ 	uint64_t submit( std::unique_ptr<CVulkanCmdBuffer> cmdBuf);
+@@ -942,7 +948,7 @@
+ 	bool createPools();
+ 	bool createShaders();
+ 	bool createScratchResources();
+-	VkPipeline compilePipeline(uint32_t layerCount, uint32_t ycbcrMask, ShaderType type, uint32_t blur_layer_count, uint32_t composite_debug, uint32_t colorspace_mask, uint32_t output_eotf, bool itm_enable, VkFormat raster_format = VK_FORMAT_UNDEFINED);
++	VkPipeline compilePipeline(uint32_t layerCount, uint32_t ycbcrMask, ShaderType type, uint32_t blur_layer_count, uint32_t composite_debug, uint32_t colorspace_mask, uint32_t output_eotf, bool itm_enable, VkFormat raster_format = VK_FORMAT_UNDEFINED, uint32_t raster_filter = 0, uint32_t raster_ctm_mask = UINT32_MAX);
+ 	void compileAllPipelines(std::stop_token st);
+ 
+ 	VkDevice m_device = nullptr;
+--- a/src/shaders/fs_composite_blit.frag
++++ b/src/shaders/fs_composite_blit.frag
+@@ -2,6 +2,8 @@
+ 
+ #extension GL_GOOGLE_include_directive : require
+ #extension GL_EXT_scalar_block_layout : require
++
++#define RASTER_SPECIALIZE_COMMON
+ 
+ #include "descriptor_set.h"
+ 
+--- a/src/shaders/shaderfilter.h
++++ b/src/shaders/shaderfilter.h
+@@ -3,7 +3,17 @@
+ 
+ const int shader_filter_max_bits = 4;
+ 
++#ifdef RASTER_SPECIALIZE_COMMON
++layout(constant_id = 8) const uint c_rasterFilter = 0;
++// All bits set keeps the generic UBO-driven path for larger layer stacks.
++layout(constant_id = 9) const uint c_rasterCtmMask = 0xffffffffu;
++#endif
++
+ uint get_layer_shaderfilter(uint layerIdx) {
++#ifdef RASTER_SPECIALIZE_COMMON
++    if (c_rasterCtmMask != 0xffffffffu)
++        return bitfieldExtract(c_rasterFilter, int(layerIdx) * shader_filter_max_bits, shader_filter_max_bits);
++#endif
+     return bitfieldExtract(u_shaderFilter, int(layerIdx) * shader_filter_max_bits, shader_filter_max_bits);
+ }
+ 
+--- a/src/shaders/composite.h
++++ b/src/shaders/composite.h
+@@ -221,7 +221,10 @@
+         color = sampleRegular(layerSampler, coord, colorspace);
+     }
+     // JoshA: AMDGPU applies 3x4 CTM like this, where A is 1.0, but it only affects .rgb.
+-    color.rgb = vec4(color.rgb, 1.0f) * u_ctm[colorspaceLayerIdx];
++#ifdef RASTER_SPECIALIZE_COMMON
++    if ((c_rasterCtmMask & (1u << colorspaceLayerIdx)) != 0u)
++#endif
++        color.rgb = vec4(color.rgb, 1.0f) * u_ctm[colorspaceLayerIdx];
+     if (bApplyColorMgmt)
+         color.rgb = apply_layer_color_mgmt(color.rgb, offsetLayerIdx, colorspace);
+ 

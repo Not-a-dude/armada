@@ -87,3 +87,8 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
   selection. Preserves LUT contents, lookup addresses, interpolation weights,
   accumulation order and FP32 precision. Tested on Adreno 618 with byte-identical
   RGBA8 output for gradient and noise inputs.
+- `patches/0039-vulkan-specialize-common-raster-state.patch`
+  source: armada
+  notes: Specializes packed filter and CTM-presence state for one/two-layer
+  generic raster pipelines. Both values are part of the pipeline cache key.
+  Larger stacks retain UBO-driven filters and all CTMs. Preserves LUTs and FP32.
