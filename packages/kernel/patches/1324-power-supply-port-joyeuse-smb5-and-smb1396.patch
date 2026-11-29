@@ -3,6 +3,7 @@ Subject: [PATCH] power: supply: port Joyeuse SMB5 and SMB1396
 Adapt the Xiaomi 4.14 charger stack to mainline TCPM, I2C,
 alarmtimer and power_supply. Use the dedicated Joyeuse device tree
 to select the driver and its battery profiles and authenticator.
+Inhibit charging at battery temperatures of 48 C and above.
 
 --- a/drivers/power/supply/Kconfig
 +++ b/drivers/power/supply/Kconfig
@@ -24901,7 +24902,7 @@ to select the driver and its battery profiles and authenticator.
 +		bool inhibit = rc ||
 +			power_supply_get_property(chip->bms_psy,
 +						  POWER_SUPPLY_PROP_TEMP, &temp) ||
-+			temp.intval < 0 || temp.intval >= 580;
++			temp.intval < 0 || temp.intval >= 480;
 +
 +		if (disable)
 +			vote(disable, "BATTERY_TELEMETRY", inhibit, 0);

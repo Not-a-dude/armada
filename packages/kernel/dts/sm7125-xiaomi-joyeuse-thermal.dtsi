@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Joyeuse: independent die and battery limits share CPU/GPU cooling devices. */
+
+/ {
+	joyeuse_batt_thermal: battery-thermal-sensor {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pm6150_adc ADC5_BAT_THERM_100K_PU>;
+		io-channel-names = "sensor-channel";
+	};
+
+	thermal-zones {
+		battery-thermal {
+			/* Battery heating is slow; poll even before the first trip. */
+			polling-delay = <1000>;
+			polling-delay-passive = <1000>;
+			thermal-sensors = <&joyeuse_batt_thermal>;
+
+			trips {
+				joyeuse_batt_alert: battery-alert {
+					temperature = <46000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&joyeuse_batt_alert>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};
+
+/* Preserve the inherited 95 C CPU trips and 110 C critical protection. */
+&cpu0_alert0 {
+	temperature = <80000>;
+};
+
+&cpu1_alert0 {
+	temperature = <80000>;
+};
+
+&cpu2_alert0 {
+	temperature = <80000>;
+};
+
+&cpu3_alert0 {
+	temperature = <80000>;
+};
+
+&cpu4_alert0 {
+	temperature = <80000>;
+};
+
+&cpu5_alert0 {
+	temperature = <80000>;
+};
+
+&cpu6_alert0 {
+	temperature = <80000>;
+};
+
+&cpu7_alert0 {
+	temperature = <80000>;
+};
+
+&cpu8_alert0 {
+	temperature = <80000>;
+};
+
+&cpu9_alert0 {
+	temperature = <80000>;
+};
+
+&{/thermal-zones/gpuss0-thermal/trips/trip-point0} {
+	temperature = <80000>;
+};
+
+&{/thermal-zones/gpuss1-thermal/trips/trip-point0} {
+	temperature = <80000>;
+};

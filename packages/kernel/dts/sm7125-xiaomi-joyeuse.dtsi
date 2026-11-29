@@ -86,3 +86,5 @@
 };
 
 #include "sm7125-xiaomi-joyeuse-charging.dtsi"
+
+#include "sm7125-xiaomi-joyeuse-thermal.dtsi"
