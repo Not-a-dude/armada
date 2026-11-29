@@ -81,8 +81,9 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
   notes: Consolidates former patches 0037-0041: raster composition, compressed
   output with compute fallback, optional 8-bit output, and the SDR fast shader.
   Removes unused CTM flags and reuses the existing raster eligibility check.
-- `patches/0038-shaders-relax-raster-lut-color-arithmetic.patch`
+- `patches/0038-shaders-share-tetrahedral-lut-fetches.patch`
   source: armada
-  notes: Permits reduced precision for color values and tetrahedral weights in
-  the generic raster shader. LUT data, interpolation, spatial coordinates and
-  LUT lookup coordinates are preserved. Other shader paths retain their precision.
+  notes: Shares the four tetrahedral LUT fetches after the existing simplex
+  selection. Preserves LUT contents, lookup addresses, interpolation weights,
+  accumulation order and FP32 precision. Tested on Adreno 618 with byte-identical
+  RGBA8 output for gradient and noise inputs.
