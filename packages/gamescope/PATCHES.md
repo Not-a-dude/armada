@@ -78,13 +78,11 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
 
 - `patches/0037-vulkan-raster-composite-for-blit-pass.patch`
   source: armada
-  notes: Also hoists the SDR shaper + 3D LUT out of per-layer sampling: when all
-  layers share one SRGB/LINEAR colourspace the chain runs once post-blend,
-  and identity LUTs are left unbound.
-
-- `patches/0041-shaders-fast-composite-f16-srgbview-hoist.patch`
+  notes: Consolidates former patches 0037-0041: raster composition, compressed
+  output with compute fallback, optional 8-bit output, and the SDR fast shader.
+  Removes unused CTM flags and reuses the existing raster eligibility check.
+- `patches/0038-shaders-relax-raster-lut-color-arithmetic.patch`
   source: armada
-  notes: Uses mediump samplers/opacity and removes per-layer CTM from
-  fs_composite_fast.frag (layers with CTM fall back to blit).
-
-
+  notes: Permits reduced precision for color values and tetrahedral weights in
+  the generic raster shader. LUT data, interpolation, spatial coordinates and
+  LUT lookup coordinates are preserved. Other shader paths retain their precision.
