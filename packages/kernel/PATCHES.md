@@ -1351,3 +1351,8 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   source: armada
   upstream: local
   notes: Adds the SC7180 CDSP PAS match, remoteproc, GLINK and non-secure FastRPC context banks used by SM7125. The hardware resources and firmware protocol are taken from the matching Atoll downstream description; only mainline drivers are used.
+
+- `patches/1331-fastrpc-fallback-to-legacy-static-memory-mapping.patch`
+  source: armada
+  upstream: local
+  notes: For firmware rejecting MEM_MAP, use the older MMAP protocol only for static mappings without offsets or attributes, and pair it with the matching unmap operation.
