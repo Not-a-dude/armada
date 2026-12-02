@@ -174,3 +174,8 @@
 		};
 	};
 };
+
+/* Atoll DSPP IGC v3.1 / gamut v4.2, CRTC color management only. */
+&mdp {
+	compatible = "qcom,sm7125-dpu";
+};

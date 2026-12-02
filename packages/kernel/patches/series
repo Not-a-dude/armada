@@ -17,6 +17,8 @@
 0077-drm-msm-dpu-plane-igc-3d-lut-color-pipelines.patch
 0077a-drm-atomic-duplicate-state-of-all-colorops.patch
 0077b-drm-msm-dpu-return-einval-when-no-sspp-is-free.patch
+0077c-drm-msm-dpu-sm7125-crtc-mmio-luts.patch
+0077d-dt-bindings-display-msm-add-sm7125-dpu.patch
 0078-drm-msm-dpu-fix-vblank-timestamps-on-command-mode-panels.patch
 0078a-drm-msm-dpu-program-merge3d-for-command-mode.patch
 0016-rp5-smooth-brightness-adjustment.patch

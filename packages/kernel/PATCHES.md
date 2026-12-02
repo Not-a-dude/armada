@@ -59,6 +59,13 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
 - `patches/0077b-drm-msm-dpu-return-einval-when-no-sspp-is-free.patch`
   source: armada
   upstream: local
+- `patches/0077c-drm-msm-dpu-sm7125-crtc-mmio-luts.patch`
+  source: armada
+  upstream: local
+  notes: SM7125-only CRTC IGC v3.1 / gamut v4.2 MMIO bring-up, exact 256/4913 blob ABI, no plane colorops; disable/master-handoff bypass. Compiled but old gamut mapping and live-load atomicity remain unvalidated on hardware. See tests/sm7125-crtc-luts.md.
+- `patches/0077d-dt-bindings-display-msm-add-sm7125-dpu.patch`
+  source: armada
+  upstream: local
 - `patches/0078-drm-msm-dpu-fix-vblank-timestamps-on-command-mode-panels.patch`
   source: armada
   upstream: local

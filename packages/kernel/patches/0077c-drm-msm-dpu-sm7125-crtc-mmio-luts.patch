@@ -1,0 +1,426 @@
+From: Armada <noreply@armada.local>
+Subject: [PATCH] drm/msm/dpu: add Atoll CRTC IGC/gamut AHB bring-up
+
+Provide the gamescope 0017 CRTC ABI for SM7125: a 256-entry DEGAMMA_LUT
+and exactly 4913 red-fastest drm_color_lut nodes in DPU_3D_LUT. Physical
+four-table padding is internal; no SSPP colorops are advertised.
+
+Use the downstream Atoll DSPP IGC v3.1 and gamut v4.2 AHB fallback.
+IGC data ports are in DSPP_TOP at DPU+0x300. REGDMA v1.2 is not ported
+and no lutdma DT resource is required for this fallback. Select a distinct
+SM7125 catalog through qcom,sm7125-dpu; leave SC7180 unchanged.
+
+Bypass the Atoll blocks on CRTC disable and clear retained color blobs
+in a blocking atomic transaction when the display master is dropped.
+Render-client close does not reset display-owner state. Retain the saved
+blobs across disable for suspend/resume restoration.
+
+This is a hardware bring-up patch, not a validated color implementation:
+old gamut table/channel packing and scanout-time single-bank MMIO loads
+still require asymmetric LUT, live swap, handoff and resume tests. The
+MMIO path does not establish tear-free live LUT replacement.
+
+Based on downstream atoll-sde.dtsi, sde_hw_dspp.c,
+sde_setup_dspp_igcv3 and sde_setup_dspp_3d_gamutv41 in
+android_kernel_xiaomi_sm6250. Depends on Armada 0068 and 0077.
+
+---
+--- a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_6_2_sc7180.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_6_2_sc7180.h
+@@ -214,4 +214,36 @@
+ 	.perf = &sc7180_perf_data,
+ };
+ 
++/* Same topology, but only Atoll has been checked against this downstream. */
++static const struct dpu_dspp_cfg sm7125_dspp[] = {
++	{
++		.name = "dspp_0", .id = DSPP_0,
++		.base = 0x54000, .len = 0x1800,
++		.sblk = &sm7125_dspp_sblk,
++	},
++};
++
++const struct dpu_mdss_cfg dpu_sm7125_cfg = {
++	.mdss_ver = &sc7180_mdss_ver,
++	.caps = &sc7180_dpu_caps,
++	.mdp = &sc7180_mdp,
++	.cdm = &dpu_cdm_5_x,
++	.ctl_count = ARRAY_SIZE(sc7180_ctl),
++	.ctl = sc7180_ctl,
++	.sspp_count = ARRAY_SIZE(sc7180_sspp),
++	.sspp = sc7180_sspp,
++	.mixer_count = ARRAY_SIZE(sc7180_lm),
++	.mixer = sc7180_lm,
++	.dspp_count = ARRAY_SIZE(sm7125_dspp),
++	.dspp = sm7125_dspp,
++	.pingpong_count = ARRAY_SIZE(sc7180_pp),
++	.pingpong = sc7180_pp,
++	.intf_count = ARRAY_SIZE(sc7180_intf),
++	.intf = sc7180_intf,
++	.wb_count = ARRAY_SIZE(sc7180_wb),
++	.wb = sc7180_wb,
++	.vbif = &sdm845_vbif,
++	.perf = &sc7180_perf_data,
++};
++
+ #endif
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -937,8 +937,11 @@
+ 				retry = true;
+ 			} else {
+ 				ctl->ops.update_pending_flush_dspp(ctl, dspp->idx, DPU_DSPP_GAMUT);
+-				ctl->ops.update_pending_flush_dspp(ctl, dspp->idx, DPU_DSPP_SB);
+-				sb_ctls |= BIT(ctl->idx);
++				if (dspp->reg_dma) {
++					ctl->ops.update_pending_flush_dspp(ctl, dspp->idx,
++									   DPU_DSPP_SB);
++					sb_ctls |= BIT(ctl->idx);
++				}
+ 			}
+ 		}
+ 
+@@ -954,8 +957,10 @@
+ 			}
+ 
+ 			ctl->ops.update_pending_flush_dspp(ctl, dspp->idx, DPU_DSPP_IGC);
+-			ctl->ops.update_pending_flush_dspp(ctl, dspp->idx, DPU_DSPP_SB);
+-			sb_ctls |= BIT(ctl->idx);
++			if (dspp->reg_dma) {
++				ctl->ops.update_pending_flush_dspp(ctl, dspp->idx, DPU_DSPP_SB);
++				sb_ctls |= BIT(ctl->idx);
++			}
+ 		}
+ 	}
+ 
+@@ -1388,6 +1393,30 @@
+ 		if (release_bandwidth)
+ 			dpu_core_perf_crtc_release_bw(crtc);
+ 		atomic_set(&dpu_crtc->frame_pending, 0);
++	}
++
++	/* Bypass before giving the old DSPP to another CRTC/client. Keep the
++	 * saved atomic blobs intact so suspend/resume can restore them.
++	 */
++	for (int i = 0; i < to_dpu_crtc_state(old_crtc_state)->num_mixers; i++) {
++		struct dpu_hw_dspp *dspp =
++			to_dpu_crtc_state(old_crtc_state)->mixers[i].hw_dspp;
++		struct dpu_hw_ctl *ctl =
++			to_dpu_crtc_state(old_crtc_state)->mixers[i].lm_ctl;
++
++		if (!dspp || !dspp->mmio_luts)
++			continue;
++		dspp->ops.setup_igc(dspp, NULL, 0);
++		dspp->ops.setup_gamut(dspp, NULL, 0);
++		dspp->ops.setup_pcc(dspp, NULL);
++		dspp->ops.setup_gc(dspp, NULL);
++		/* The encoder has stopped; latch bypass even if the next
++		 * topology no longer reserves this DSPP.
++		 */
++		ctl->ops.clear_pending_flush(ctl);
++		ctl->ops.update_pending_flush_dspp(ctl, dspp->idx, DPU_DSPP_IGC);
++		ctl->ops.trigger_flush(ctl);
++		ctl->ops.clear_pending_flush(ctl);
+ 	}
+ 
+ 	dpu_core_perf_crtc_update(crtc, 0);
+@@ -1716,7 +1745,8 @@
+ 
+ 	/* DEGAMMA_LUT_SIZE only caps the blob; the IGC table needs every entry */
+ 	if (crtc_state->degamma_lut &&
+-	    drm_color_lut_size(crtc_state->degamma_lut) != DPU_DEGAMMA_LUT_SIZE) {
++	    crtc_state->degamma_lut->length !=
++	    DPU_DEGAMMA_LUT_SIZE * sizeof(struct drm_color_lut)) {
+ 		DRM_DEBUG_ATOMIC("crtc%d: degamma lut has %d entries, need %d\n",
+ 				 crtc->base.id, drm_color_lut_size(crtc_state->degamma_lut),
+ 				 DPU_DEGAMMA_LUT_SIZE);
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.c
+@@ -468,6 +468,18 @@
+ 		.len = 0x40, .version = 0x10008},
+ };
+ 
++/* Atoll: AHB-accessible IGC v3.1 and gamut v4.2 (not LUT-bus blocks). */
++static const struct dpu_dspp_sub_blks sm7125_dspp_sblk = {
++	.pcc = {.name = "pcc", .base = 0x1700,
++		.len = 0x90, .version = 0x40000},
++	.gc = {.name = "gc", .base = 0x17c0,
++		.len = 0x40, .version = 0x10008},
++	.igc = {.name = "igc", .base = 0,
++		.len = 0x800, .version = 0x30001},
++	.gamut = {.name = "gamut", .base = 0x1000,
++		.len = 0x100, .version = 0x40002},
++};
++
+ static const struct dpu_dspp_sub_blks sm8550_dspp_sblk = {
+ 	.pcc = {.name = "pcc", .base = 0x1700,
+ 		.len = 0x90, .version = 0x40000},
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
+@@ -809,6 +809,7 @@
+ extern const struct dpu_mdss_cfg dpu_sm7150_cfg;
+ extern const struct dpu_mdss_cfg dpu_sm8250_cfg;
+ extern const struct dpu_mdss_cfg dpu_sc7180_cfg;
++extern const struct dpu_mdss_cfg dpu_sm7125_cfg;
+ extern const struct dpu_mdss_cfg dpu_sm6115_cfg;
+ extern const struct dpu_mdss_cfg dpu_sm6125_cfg;
+ extern const struct dpu_mdss_cfg dpu_sm6150_cfg;
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.c
+@@ -298,6 +298,81 @@
+ 	ctx->reg_dma = NULL;
+ }
+ 
++/*
++ * Atoll AHB fallback, matching downstream sde_setup_dspp_igcv3 and
++ * sde_setup_dspp_3d_gamutv41. Unlike newer IGCs this table has 256
++ * samples, not 257. DSPP_TOP is at MDP+0x300 (downstream MDP+0x1300).
++ */
++static int dpu_setup_dspp_igc_v31(struct dpu_hw_dspp *ctx,
++			       const struct drm_color_lut *lut, int ctl_idx)
++{
++	int c, i;
++
++	if (!lut) {
++		DPU_REG_WRITE(&ctx->hw, 0, 0);
++		return 0;
++	}
++
++	for (c = 0; c < 3; c++) {
++		for (i = 0; i < DPU_DEGAMMA_LUT_SIZE; i++) {
++			u16 sample = c == 0 ? lut[i].green :
++				     c == 1 ? lut[i].blue : lut[i].red;
++			u32 val = drm_color_lut_extract(sample, 12);
++
++			/* Inverted DSPP selection mask; index reset on first word. */
++			val |= (0xf & ~BIT(ctx->idx - DSPP_0)) << 28;
++			if (!i)
++				val |= BIT(25);
++			DPU_REG_WRITE(&ctx->hw_top, c * 4, val);
++		}
++	}
++
++	/* No dithering requested by the DRM blob. */
++	DPU_REG_WRITE(&ctx->hw, 0x7e0, 0);
++	DPU_REG_WRITE(&ctx->hw, 0, BIT(0));
++	return 0;
++}
++
++/*
++ * The UAPI is always 4913 red-fastest RGB nodes. The four physical
++ * tables have 1229 slots each: the final three slots are internal padding,
++ * never part of a userspace blob. Old gamut uses two packed AHB ports,
++ * not the SM8550 LUT-bus format. The table/channel mapping needs the
++ * asymmetric-LUT hardware test before this bring-up backend is validated.
++ */
++static int dpu_setup_dspp_gamut_v42(struct dpu_hw_dspp *ctx,
++				 const struct drm_color_lut *lut, int ctl_idx)
++{
++	u32 base = ctx->cap->sblk->gamut.base;
++	int table, slot;
++
++	if (!lut) {
++		DPU_REG_WRITE(&ctx->hw, base, 0);
++		return 0;
++	}
++
++	for (table = 0; table < 4; table++) {
++		DPU_REG_WRITE(&ctx->hw, base + 0x4, BIT(12 + table));
++		for (slot = 0; slot < 1229; slot++) {
++			unsigned int n = slot * 4 + table;
++			u32 r = 0, g = 0, b = 0;
++
++			if (n < DPU_GAMUT_3D_SIZE) {
++				r = drm_color_lut_extract(lut[n].red, 12);
++				g = drm_color_lut_extract(lut[n].green, 12);
++				b = drm_color_lut_extract(lut[n].blue, 12);
++			}
++			/* c0=G, c1=B, c2=R, as in the other DSPP blocks. */
++			DPU_REG_WRITE(&ctx->hw, base + 0xc, (r << 16) | b);
++			DPU_REG_WRITE(&ctx->hw, base + 0x8, g);
++		}
++	}
++
++	/* Mode 17, mapping/scaling disabled. */
++	DPU_REG_WRITE(&ctx->hw, base, BIT(0));
++	return 0;
++}
++
+ /**
+  * dpu_hw_dspp_init() - Initializes the DSPP hw driver object.
+  * should be called once before accessing every DSPP.
+@@ -330,5 +405,14 @@
+ 	if (c->cap->sblk->gc.base)
+ 		c->ops.setup_gc = dpu_setup_dspp_gc;
+ 
++	if (cfg->sblk->igc.version == 0x30001 &&
++	    cfg->sblk->gamut.version == 0x40002) {
++		c->hw_top.blk_addr = addr + 0x300;
++		c->hw_top.log_mask = DPU_DBG_MASK_DSPP;
++		c->mmio_luts = true;
++		c->ops.setup_igc = dpu_setup_dspp_igc_v31;
++		c->ops.setup_gamut = dpu_setup_dspp_gamut_v42;
++	}
++
+ 	return c;
+ }
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.h
+@@ -109,6 +109,8 @@
+ struct dpu_hw_dspp {
+ 	struct dpu_hw_blk base;
+ 	struct dpu_hw_blk_reg_map hw;
++	/* IGC v3.1 data ports are shared in DSPP_TOP. */
++	struct dpu_hw_blk_reg_map hw_top;
+ 
+ 	/* dspp */
+ 	int idx;
+@@ -116,6 +118,9 @@
+ 
+ 	/* Ops */
+ 	struct dpu_hw_dspp_ops ops;
++
++	/* Atoll AHB backend; no plane color pipeline is provided. */
++	bool mmio_luts;
+ 
+ 	/* LUTDMA, set once the engine exists */
+ 	struct dpu_reg_dma *reg_dma;
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -14,6 +14,7 @@
+ #include <linux/of_irq.h>
+ #include <linux/pm_opp.h>
+ 
++#include <drm/drm_atomic_uapi.h>
+ #include <drm/drm_crtc.h>
+ #include <drm/drm_file.h>
+ #include <drm/drm_framebuffer.h>
+@@ -1133,7 +1134,71 @@
+ 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
+ }
+ 
++/*
++ * CRTC blobs outlive the fd that created them. Clear the Atoll output
++ * transform in a blocking atomic transaction before the next master can
++ * inherit it. In particular a compositor crash must not tint KWin.
++ */
++static void dpu_kms_master_drop(struct msm_kms *kms)
++{
++	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
++	struct drm_device *dev = kms->dev;
++	struct drm_modeset_acquire_ctx ctx;
++	struct drm_atomic_commit *state;
++	struct drm_crtc *crtc;
++	int ret;
++
++	if (dpu_kms->catalog != &dpu_sm7125_cfg)
++		return;
++
++	state = drm_atomic_commit_alloc(dev);
++	if (!state) {
++		drm_err(dev, "cannot allocate Atoll color handoff state\n");
++		return;
++	}
++
++	drm_modeset_acquire_init(&ctx, 0);
++	state->acquire_ctx = &ctx;
++	state->allow_modeset = true;
++retry:
++	ret = drm_modeset_lock_all_ctx(dev, &ctx);
++	if (ret)
++		goto out;
++
++	drm_for_each_crtc(crtc, dev) {
++		struct drm_crtc_state *cstate = drm_atomic_get_crtc_state(state, crtc);
++
++		if (IS_ERR(cstate)) {
++			ret = PTR_ERR(cstate);
++			goto out;
++		}
++
++		cstate->color_mgmt_changed |=
++			drm_property_replace_blob(&cstate->degamma_lut, NULL);
++		cstate->color_mgmt_changed |=
++			drm_property_replace_blob(&to_dpu_crtc_state(cstate)->lut3d, NULL);
++		cstate->color_mgmt_changed |=
++			drm_property_replace_blob(&cstate->ctm, NULL);
++		cstate->color_mgmt_changed |=
++			drm_property_replace_blob(&cstate->gamma_lut, NULL);
++	}
++
++	ret = drm_atomic_commit(state);
++out:
++	if (ret == -EDEADLK) {
++		drm_atomic_commit_clear(state);
++		drm_modeset_backoff(&ctx);
++		goto retry;
++	}
++	if (ret)
++		drm_err(dev, "failed to bypass Atoll color state on master drop: %d\n", ret);
++	drm_atomic_commit_put(state);
++	drm_modeset_drop_locks(&ctx);
++	drm_modeset_acquire_fini(&ctx);
++}
++
+ static const struct msm_kms_funcs kms_funcs = {
++	.master_drop = dpu_kms_master_drop,
+ 	.hw_init         = dpu_kms_hw_init,
+ 	.irq_preinstall  = dpu_core_irq_preinstall,
+ 	.irq_postinstall = dpu_irq_postinstall,
+@@ -1640,6 +1705,7 @@
+ 	{ .compatible = "qcom,sdm670-dpu", .data = &dpu_sdm670_cfg, },
+ 	{ .compatible = "qcom,sdm845-dpu", .data = &dpu_sdm845_cfg, },
+ 	{ .compatible = "qcom,sc7180-dpu", .data = &dpu_sc7180_cfg, },
++	{ .compatible = "qcom,sm7125-dpu", .data = &dpu_sm7125_cfg, },
+ 	{ .compatible = "qcom,sc7280-dpu", .data = &dpu_sc7280_cfg, },
+ 	{ .compatible = "qcom,sc8180x-dpu", .data = &dpu_sc8180x_cfg, },
+ 	{ .compatible = "qcom,sc8280xp-dpu", .data = &dpu_sc8280xp_cfg, },
+--- a/drivers/gpu/drm/msm/msm_drv.c
++++ b/drivers/gpu/drm/msm/msm_drv.c
+@@ -292,6 +292,18 @@
+ 		msm_context_set_sysprof(ctx, priv->gpu, 0);
+ 
+ 	context_close(ctx);
++}
++
++/* Only the display master relinquishes KMS state, never a render client. */
++static void msm_master_drop(struct drm_device *dev, struct drm_file *file)
++{
++#ifdef CONFIG_DRM_MSM_KMS
++	struct msm_drm_private *priv = dev->dev_private;
++	struct msm_kms *kms = priv->kms;
++
++	if (kms && kms->funcs->master_drop)
++		kms->funcs->master_drop(kms);
++#endif
+ }
+ 
+ /*
+@@ -839,6 +851,7 @@
+ 
+ static const struct drm_driver msm_driver = {
+ 	.driver_features    = DRIVER_FEATURES_GPU | DRIVER_FEATURES_KMS,
++	.master_drop        = msm_master_drop,
+ 	.open               = msm_open,
+ 	.postclose          = msm_postclose,
+ 	.dumb_create        = msm_gem_dumb_create,
+@@ -862,6 +875,7 @@
+ 
+ static const struct drm_driver msm_kms_driver = {
+ 	.driver_features    = DRIVER_FEATURES_KMS,
++	.master_drop        = msm_master_drop,
+ 	.open               = msm_open,
+ 	.postclose          = msm_postclose,
+ 	.dumb_create        = msm_gem_dumb_create,
+--- a/drivers/gpu/drm/msm/msm_kms.h
++++ b/drivers/gpu/drm/msm/msm_kms.h
+@@ -23,6 +23,9 @@
+  * for constructing the appropriate planes/crtcs/encoders/connectors.
+  */
+ struct msm_kms_funcs {
++	/* Reset display-owner color state at DRM master handoff. */
++	void (*master_drop)(struct msm_kms *kms);
++
+ 	/* hw initialization: */
+ 	int (*hw_init)(struct msm_kms *kms);
+ 	/* irq handling: */
