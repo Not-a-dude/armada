@@ -16,8 +16,8 @@ dnf -y install gcc binutils make bc bison flex openssl-devel \
     elfutils-libelf-devel dwarves zstd xz cpio patch curl perl-interpreter python3 \
     findutils diffutils gawk grep sed coreutils hostname gzip tar ccache kmod util-linux \
     clang lld llvm
-# Fedora updates currently pair zstd 1.5.7 with libzstd 1.6.0; the CLI rejects
-# that combination. Restore the matching library from the base repository.
-dnf -y downgrade libzstd libzstd-devel
+# The install above can upgrade libzstd (pulled in by the -devel packages)
+# without upgrading the zstd binary, which then refuses to run.
+dnf -y upgrade zstd
 WORK_DIR=/tmp/armada-kernel-build OUT_DIR=/work/out \
     bash scripts/build-kernel.sh

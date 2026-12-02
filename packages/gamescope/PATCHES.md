@@ -92,3 +92,8 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
   notes: Specializes packed filter and CTM-presence state for one/two-layer
   generic raster pipelines. Both values are part of the pipeline cache key.
   Larger stacks retain UBO-driven filters and all CTMs. Preserves LUTs and FP32.
+- `patches/0040-wayland-move-cursor-for-host-pointer-motion.patch`
+  source: armada
+
+- `patches/0041-wayland-forward-touchpad-scrolling.patch`
+  source: armada
