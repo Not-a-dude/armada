@@ -235,9 +235,9 @@ android_kernel_xiaomi_sm6250. Depends on Armada 0068 and 0077.
 +				g = drm_color_lut_extract(lut[n].green, 12);
 +				b = drm_color_lut_extract(lut[n].blue, 12);
 +			}
-+			/* c0=G, c1=B, c2=R, as in the other DSPP blocks. */
-+			DPU_REG_WRITE(&ctx->hw, base + 0xc, (r << 16) | b);
-+			DPU_REG_WRITE(&ctx->hw, base + 0x8, g);
++			/* c0=G, c1=B, c2=R: LOWER_COLOR (0x8) = (c2 << 16) | c1, UPPER_COLOR (0xc) = c0. */
++			DPU_REG_WRITE(&ctx->hw, base + 0x8, (r << 16) | b);
++			DPU_REG_WRITE(&ctx->hw, base + 0xc, g);
 +		}
 +	}
 +
