@@ -389,3 +389,6 @@ v2_20260420_neil_armstrong_arm64_qcom_sm8650_misc_enhancements.patch
 1328-fastrpc-release-only-initialized-process.patch
 1329-fastrpc-limit-sm7125-cdsp-iova-window.patch
 0020-ASoC-qcom-sc7180-allow-codec-dma-dais.patch
+
+1330-fastrpc-send-all-create-attr-arguments.patch
+1331-fastrpc-fallback-to-legacy-static-memory-mapping.patch

@@ -40,7 +40,7 @@ Signed-off-by: Armada Linux <armada@localhost>
 +		.client_id = fl->client_id,
 +		.flags = req->flags,
 +		.vaddr = req->vaddrin,
-+		.num = 1,
++		.num = sizeof(struct fastrpc_phy_page),
 +	};
 +	struct fastrpc_phy_page page = {
 +		.addr = map->dma_addr,
