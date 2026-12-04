@@ -12685,7 +12685,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +MODULE_LICENSE("GPL v2");
 --- /dev/null
 +++ b/drivers/power/supply/qcom-joyeuse/smb5-lib.c
-@@ -0,0 +1,9565 @@
+@@ -0,0 +1,9546 @@
 +/* Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
 + * Copyright (C) 2020 XiaoMi, Inc.
 + *
@@ -13553,94 +13553,70 @@ Inhibit charging at battery temperatures of 48 C and above.
 +
 +int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 +{
-+	union power_supply_propval pval = {0,};
-+	int rc = 0;
-+	int termi = -220;
++	union power_supply_propval pval = {0};
++	bool local = device_property_read_bool(chg->dev,
++					      "xiaomi,software-fastcharge");
++	int rc, termi;
 +
 +	if (!chg->bms_psy)
-+		return 0;
++		return -ENODEV;
 +
-+	if (smb5_has_33w_profile(chg)) {
-+	rc = power_supply_get_property(chg->bms_psy,
-+				POWER_SUPPLY_PROP_AUTHENTIC, &pval);
-+	if (rc < 0) {
-+		smblib_err(chg, "Couldn't get battery authentic:%d\n", rc);
-+		return rc;
-+	}
-+	if (!pval.intval)
++	if (local && !chg->pd_active && !chg->qc3p5_authenticated &&
++	    !chg->is_qc_class_b)
 +		enable = false;
++
++	if (smb5_has_33w_profile(chg) && !local) {
++		rc = power_supply_get_property(chg->bms_psy,
++					     POWER_SUPPLY_PROP_AUTHENTIC, &pval);
++		if (rc < 0 || !pval.intval)
++			enable = false;
 +	}
 +
-+	/*if soc > 90 do not set fastcharge flag*/
 +	rc = power_supply_get_property(chg->bms_psy,
-+			POWER_SUPPLY_PROP_CAPACITY, &pval);
-+	if (rc < 0) {
-+		smblib_err(chg, "Couldn't get bms capacity:%d\n", rc);
-+		return rc;
-+	}
-+
-+	if (enable && pval.intval >= 90) {
-+		smblib_dbg(chg, PR_MISC, "soc:%d is more than 90"
-+			"do not setfastcharge mode\n", pval.intval);
++				     POWER_SUPPLY_PROP_CAPACITY, &pval);
++	if (rc < 0 || pval.intval < 0 || pval.intval >= 90)
 +		enable = false;
-+	}
-+	/*if temp > 450 or temp < 150 do not set fastcharge flag*/
++
 +	rc = power_supply_get_property(chg->bms_psy,
-+					POWER_SUPPLY_PROP_TEMP, &pval);
-+	if (rc < 0) {
-+			smblib_err(chg, "Couldn't get bms temp:%d\n", rc);
-+			enable = false;
-+	}
++				     POWER_SUPPLY_PROP_TEMP, &pval);
++	if (rc < 0 || pval.intval <= 150 || pval.intval >= 450)
++		enable = false;
 +
-+	if (enable && (pval.intval >= 450 || pval.intval <= 150)) {
-+			smblib_dbg(chg, PR_MISC, "temp:%d is abort"
-+							"do not setfastcharge mode\n", pval.intval);
-+			enable = false;
-+	}
-+
-+	if (enable && (lct_check_hwversion() == INDIA_HWVERSION)) {
-+			smblib_dbg(chg, PR_MISC," INDIA HWVERSION do not setcharge mode\n");
-+			enable = false;
-+	}
-+
-+	pval.intval = enable;
-+	rc = power_supply_set_property(chg->bms_psy,
-+			POWER_SUPPLY_PROP_FASTCHARGE_MODE, &pval);
-+	if (rc < 0) {
-+		smblib_err(chg, "Couldn't write fastcharge mode:%d\n", rc);
-+		goto set_term;
-+	}
++	if (lct_check_hwversion() == INDIA_HWVERSION)
++		enable = false;
 +
 +	if (enable) {
-+		/* ffc need clear 4.45V non_fcc_vfloat_voter first */
-+		vote(chg->fv_votable, NON_FFC_VFLOAT_VOTER, false, 0);
 +		rc = power_supply_get_property(chg->bms_psy,
 +				POWER_SUPPLY_PROP_FFC_CHG_TERMINATION_CURRENT, &pval);
-+		if (rc < 0) {
-+			smblib_err(chg, "Couldn't ffc termination current:%d\n", rc);
-+			goto set_term;
-+		}
++		if (rc < 0)
++			return rc;
 +		termi = pval.intval;
-+
 +	} else {
-+		/* when disable fast charge mode, need set vfloat back to 4.45V */
-+		vote(chg->fv_votable, NON_FFC_VFLOAT_VOTER,
-+				true, NON_FFC_VFLOAT_UV);
 +		termi = chg->chg_term_current_thresh_hi_from_dts;
 +	}
 +
-+set_term:
-+	smb5_config_iterm(chg, termi, 0);
++	rc = smb5_config_iterm(chg, termi, 0);
++	if (rc < 0)
++		return rc;
++
++	pval.intval = enable;
++	rc = power_supply_set_property(chg->bms_psy,
++				       POWER_SUPPLY_PROP_FASTCHARGE_MODE, &pval);
++	if (rc < 0)
++		return rc;
++
++	rc = vote(chg->fv_votable, NON_FFC_VFLOAT_VOTER,
++		  !enable, NON_FFC_VFLOAT_UV);
++	if (rc < 0)
++		return rc;
 +
 +	rc = vote(chg->fcc_votable, PD_VERIFED_VOTER,
-+			!enable, PD_UNVERIFED_CURRENT);
++		  !enable, PD_UNVERIFED_CURRENT);
++	if (rc < 0)
++		return rc;
 +
-+	rc = vote(chg->fv_votable, PD_VERIFED_VOTER,
-+			!enable, PD_UNVERIFED_VOLTAGE);
-+
-+	pr_info("fastcharge mode:%d termi:%d\n", enable, termi);
-+
-+	return 0;
++	return vote(chg->fv_votable, PD_VERIFED_VOTER,
++		    !enable, PD_UNVERIFED_VOLTAGE);
 +}
 +
 +static int smblib_usb_pd_adapter_allowance_override(struct smb_charger *chg,
@@ -17956,6 +17932,9 @@ Inhibit charging at battery temperatures of 48 C and above.
 +		smblib_set_fastcharge_mode(chg, false);
 +
 +	chg->pd_active = val->intval;
++	if (chg->tcpm_managed &&
++	    device_property_read_bool(chg->dev, "xiaomi,software-fastcharge"))
++		chg->pd_verifed = !!chg->pd_active;
 +
 +	smblib_apsd_enable(chg, !chg->pd_active);
 +
@@ -17973,15 +17952,14 @@ Inhibit charging at battery temperatures of 48 C and above.
 +		 * pd_current_max
 +		 */
 +		vote(chg->usb_icl_votable, PD_VOTER, true, USBIN_100MA);
++		vote(chg->usb_icl_votable, DCP_VOTER, false, 0);
 +		vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
 +		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, false, 0);
 +
-+		/*set the icl to PD_UNVERIFED_CURRENT when pd is not verifed*/
-+		if (!chg->pd_verifed) {
-+			rc = vote(chg->fcc_votable, PD_VERIFED_VOTER, true, PD_UNVERIFED_CURRENT);
-+			if (rc < 0)
-+				smblib_err(chg, "Couldn't unvote PD_VERIFED_VOTER, rc=%d\n", rc);
-+		}
++		rc = vote(chg->fcc_votable, PD_VERIFED_VOTER,
++			  !chg->pd_verifed, PD_UNVERIFED_CURRENT);
++		if (rc < 0)
++			smblib_err(chg, "Couldn't update PD_VERIFED_VOTER, rc=%d\n", rc);
 +
 +		/*
 +		 * For PPS, Charge Pump is preferred over parallel charger if
@@ -19508,6 +19486,9 @@ Inhibit charging at battery temperatures of 48 C and above.
 +static void smblib_handle_hvdcp_check_timeout(struct smb_charger *chg,
 +					      bool rising, bool qc_charger)
 +{
++	if (chg->pd_active)
++		return;
++
 +	if (rising) {
 +
 +		if (qc_charger) {
@@ -25317,10 +25298,18 @@ Inhibit charging at battery temperatures of 48 C and above.
  	int eta_current_ua;
  	int smoothed_soc;
  	unsigned long last_step_jiffies;
-@@ -383,6 +418,21 @@
+@@ -383,6 +418,29 @@
  	*val = div_s64((s64)temp * chip->current_lsb_na, 1000);
  
  	return 0;
++}
++
++static bool qcom_qg_fastcharge_allowed(struct qcom_qg_chip *chip)
++{
++	return chip->joyeuse && chip->smb5_charger && chip->ocv_profile &&
++		chip->ffc_term_ma < 0 &&
++		(chip->authentic || device_property_read_bool(chip->dev,
++						"xiaomi,software-fastcharge"));
 +}
 +
 +static int qcom_qg_get_burst_current(struct qcom_qg_chip *chip, int *val)
@@ -25339,7 +25328,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  }
  
  static int qcom_qg_get_voltage(struct qcom_qg_chip *chip, u8 offset, int *val)
-@@ -480,9 +530,233 @@
+@@ -480,9 +538,233 @@
  	return 0;
  }
  
@@ -25573,7 +25562,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  	u64 now = ktime_get_boottime_seconds(), elapsed;
  	u8 stored_soc;
  	bool plugged;
-@@ -499,23 +773,27 @@
+@@ -499,23 +781,27 @@
  		if (!iio_read_channel_processed(chip->batt_therm_chan, &temp_raw))
  			t_dc = temp_raw / 100;
  	}
@@ -25608,7 +25597,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  
  		if ((i_now < 0) != (chip->eta_current_ua < 0))
  			chip->eta_current_ua = i_now;
-@@ -523,8 +801,8 @@
+@@ -523,8 +809,8 @@
  			chip->eta_current_ua += div_s64((s64)(i_now -
  						 chip->eta_current_ua) * elapsed, 60);
  		chip->charge_remainder_ua_s += (s64)i_now * elapsed;
@@ -25619,7 +25608,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  		chip->soc_centi -= delta;
  		chip->soc_centi = clamp(chip->soc_centi, 0, 10000);
  	}
-@@ -535,8 +813,8 @@
+@@ -535,8 +821,8 @@
  			chip->rest_start_s = now;
  		if (now - chip->rest_start_s >= QG_REST_TIME_S &&
  		    now - chip->last_ocv_correction_s >= QG_REST_TIME_S &&
@@ -25630,7 +25619,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  			chip->last_ocv_correction_s = now;
  		}
  	} else {
-@@ -549,14 +827,26 @@
+@@ -549,14 +835,26 @@
  	if (plugged && v_now >= 4430000 && abs(i_now) < QG_REST_CURRENT_UA &&
  	    chip->rest_start_s && now - chip->rest_start_s >= QG_REST_TIME_S)
  		chip->soc_centi = 10000;
@@ -25659,7 +25648,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  			chip->saved_soc = next_soc;
  	}
  	mutex_unlock(&chip->soc_lock);
-@@ -577,6 +867,11 @@
+@@ -577,6 +875,11 @@
  }
  
  static enum power_supply_property qcom_qg_props[] = {
@@ -25671,7 +25660,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  	POWER_SUPPLY_PROP_STATUS,
  	POWER_SUPPLY_PROP_SCOPE,
  	POWER_SUPPLY_PROP_TECHNOLOGY,
-@@ -590,9 +885,11 @@
+@@ -590,9 +893,11 @@
  	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
  	POWER_SUPPLY_PROP_CHARGE_FULL,
  	POWER_SUPPLY_PROP_CHARGE_NOW,
@@ -25683,7 +25672,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  	POWER_SUPPLY_PROP_TEMP,
  	POWER_SUPPLY_PROP_MODEL_NAME,
  	POWER_SUPPLY_PROP_MANUFACTURER,
-@@ -625,7 +922,45 @@
+@@ -625,7 +930,45 @@
  	int ret;
  
  	switch (psp) {
@@ -25694,7 +25683,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +		val->intval = READ_ONCE(chip->fastcharge);
 +		break;
 +	case POWER_SUPPLY_PROP_FFC_CHG_TERMINATION_CURRENT:
-+		if (!chip->authentic || !chip->ffc_term_ma)
++		if (!qcom_qg_fastcharge_allowed(chip))
 +			return -ENODATA;
 +		val->intval = chip->ffc_term_ma;
 +		break;
@@ -25729,7 +25718,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  		if (qcom_qg_is_cable_plugged(chip)) {
  			int cap = 0;
  			qcom_qg_get_capacity(chip, &cap);
-@@ -644,7 +979,7 @@
+@@ -644,7 +987,7 @@
  		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
  		break;
  	case POWER_SUPPLY_PROP_MODEL_NAME:
@@ -25738,7 +25727,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  		break;
  	case POWER_SUPPLY_PROP_MANUFACTURER:
  		val->strval = "Xiaomi";
-@@ -682,7 +1017,10 @@
+@@ -682,7 +1025,10 @@
  		}
  		break;
  	case POWER_SUPPLY_PROP_CURRENT_NOW:
@@ -25750,7 +25739,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  				QG_LAST_ADC_I_DATA0_REG, &val->intval);
  		if (ret)
  			return ret;
-@@ -705,16 +1043,8 @@
+@@ -705,16 +1051,8 @@
  		val->intval = chip->batt_info->charge_full_design_uah;
  		break;
  	case POWER_SUPPLY_PROP_CHARGE_FULL:
@@ -25769,7 +25758,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  		break;
  	case POWER_SUPPLY_PROP_CAPACITY:
  		ret = qcom_qg_get_capacity(chip, &val->intval);
-@@ -722,27 +1052,34 @@
+@@ -722,27 +1060,34 @@
  			return ret;
  		break;
  	case POWER_SUPPLY_PROP_CHARGE_NOW:
@@ -25808,7 +25797,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  						 10000LL * current_ua);
  		}
  		mutex_unlock(&chip->soc_lock);
-@@ -760,12 +1097,28 @@
+@@ -760,12 +1105,28 @@
  	return 0;
  }
  
@@ -25820,7 +25809,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +
 +	if (!chip->joyeuse || prop != POWER_SUPPLY_PROP_FASTCHARGE_MODE)
 +		return -EINVAL;
-+	if (val->intval && (!chip->authentic || !chip->ffc_term_ma))
++	if (val->intval && !qcom_qg_fastcharge_allowed(chip))
 +		return -EACCES;
 +
 +	WRITE_ONCE(chip->fastcharge, !!val->intval);
@@ -25837,7 +25826,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  };
  
  static void qcom_qg_refresh_work(struct work_struct *w)
-@@ -810,6 +1163,8 @@
+@@ -810,6 +1171,8 @@
  
  	chip->dev = &pdev->dev;
  	chip->joyeuse = of_machine_is_compatible("xiaomi,joyeuse");
@@ -25846,7 +25835,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  
  	/* Regmap */
  	chip->regmap = dev_get_regmap(chip->dev->parent, NULL);
-@@ -848,6 +1203,26 @@
+@@ -848,6 +1211,26 @@
  		return dev_err_probe(chip->dev, PTR_ERR(chip->batt_therm_chan),
  				     "Couldn't get batt-therm IIO channel\n");
  
@@ -25873,7 +25862,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  	/* NVMEM for SDAM access */
  	chip->sdam = devm_nvmem_device_get(chip->dev, NULL);
  	if (IS_ERR(chip->sdam))
-@@ -857,6 +1232,19 @@
+@@ -857,6 +1240,19 @@
  		u8 zero = 0;
  
  		nvmem_device_write(chip->sdam, QG_SDAM_VALID_OFFSET, 1, &zero);
@@ -25893,7 +25882,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  	}
  
  	psy_cfg.drv_data = chip;
-@@ -904,6 +1292,9 @@
+@@ -904,6 +1300,9 @@
  
  	if (!chip || !chip->sdam || chip->reported_soc < 0)
  		return;
@@ -25903,7 +25892,7 @@ Inhibit charging at battery temperatures of 48 C and above.
  	soc = chip->reported_soc;
  	nvmem_device_write(chip->sdam, QG_SDAM_SOC_OFFSET, 1, &soc);
  	if (!chip->joyeuse) {
-@@ -911,6 +1302,7 @@
+@@ -911,6 +1310,7 @@
  
  		nvmem_device_write(chip->sdam, QG_SDAM_VALID_OFFSET, 1, &zero);
  	}

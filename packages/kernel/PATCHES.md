@@ -1374,6 +1374,15 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   upstream: local
   notes: Adds the PM6150 SMB5 charger node, USB input ADC channels, and a TCPM current-limit bridge. The Xiaomi board DTS configures direct-charge and thermal limits. SMB1396 charge-pump modes are excluded.
 
+- `patches/1323-power-supply-qcom-smb5-compatibility.patch`
+  source: armada
+  upstream: local
+
+- `patches/1324-power-supply-port-joyeuse-smb5-and-smb1396.patch`
+  source: armada
+  upstream: local
+  notes: Adapts the Joyeuse charging stack to mainline, clears stale DCP limits during PD, and permits board-selected software fast-charge authorization with profile and telemetry checks.
+
 - `patches/1325-remoteproc-qcom-add-sc7180-cdsp.patch`
   source: armada
   upstream: local

@@ -106,6 +106,7 @@
 		                              4480000  3800000>;
 		mi,six-pin-step-chg;
 		mi,support-ffc;
+		xiaomi,software-fastcharge;
 		qcom,temp-27W-enable;
 
 		qcom,chgr@1000 {
@@ -251,6 +252,7 @@
 &pm6150_qgauge {
 	qcom,battery-data = <&joyeuse_battery_profiles>;
 	xiaomi,battery-auth = <&joyeuse_battery_auth>;
+	xiaomi,software-fastcharge;
 };
 
 &pm6150_typec {
