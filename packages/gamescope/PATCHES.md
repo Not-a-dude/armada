@@ -103,6 +103,7 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
 
 - `patches/0038-drm-add-direct-auto-hdr.patch`
   source: armada
+  notes: Preserves the raster sampling guard and defines the expanded LUT count without requiring shader-local EOTF constants.
 
 - `patches/0039-wsi-allow-disabling-hdr-per-process.patch`
   source: armada
