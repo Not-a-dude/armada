@@ -8747,7 +8747,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +		vote(chg->fv_votable, J6A_INDIA_FV_VOTER, true, J6A_INDIA_VFLOAT);
 +	}
 +
-+	if (lct_check_hwversion() == GLOBAL_HWVERSION)
++	if (lct_check_hwversion() == GLOBAL_HWVERSION && !smb5_has_33w_profile(chg))
 +		vote(chg->fcc_votable, J6A_GLOBAL_FCC_VOTER, true, J6A_GLOBAL_CURRENT);
 +
 +	/* if support ffc, default vfloat set to 4.45V, only fast charge need override to 4.48V */
@@ -23877,7 +23877,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +#endif /* __SMB5_CHARGER_REG_H */
 --- /dev/null
 +++ b/drivers/power/supply/qcom-joyeuse/step-chg-jeita.c
-@@ -0,0 +1,1169 @@
+@@ -0,0 +1,1170 @@
 +/* Copyright (c) 2017-2019 The Linux Foundation. All rights reserved.
 + * Copyright (C) 2020 XiaoMi, Inc.
 + *
@@ -24199,7 +24199,8 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	chip->fcc_votable = find_votable("FCC");
 +	if (chip->fcc_votable)
 +		vote(chip->fcc_votable, BATT_PROFILE_VOTER, true,
-+		     min(max_fcc_ma, auth_profile ? 5900 : 3500) * 1000);
++		     (auth_profile ? min(max_fcc_ma, 5900U) :
++		      (of_property_read_bool(chip->dev->of_node, "xiaomi,software-fastcharge") ? 5900U : min(max_fcc_ma, 3500U))) * 1000);
 +
 +	chip->taper_fcc = of_property_read_bool(profile_node, "qcom,taper-fcc");
 +
