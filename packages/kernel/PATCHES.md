@@ -1392,3 +1392,8 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   source: armada
   upstream: local
   notes: For firmware rejecting MEM_MAP, use the older MMAP protocol only for static mappings without offsets or attributes, and pair it with the matching unmap operation.
+
+- `patches/1332-usb-typec-tcpm-add-xiaomi-mipps-uvdm-support.patch`
+  source: armada
+  upstream: local
+  notes: Exposes Xiaomi SVID 0x2717 UVDM authentication sysfs on TCPM ports with set_sink_limit and re-queries Source_Capabilities when pd_verifed is asserted.

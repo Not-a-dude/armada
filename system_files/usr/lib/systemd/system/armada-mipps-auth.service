@@ -1,0 +1,7 @@
+[Unit]
+Description=Xiaomi MiPPS Charger Authentication
+ConditionPathExistsGlob=/sys/class/typec/port*/device/xiaomi/request_vdm_cmd
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/armada/armada-mipps-auth --role-first

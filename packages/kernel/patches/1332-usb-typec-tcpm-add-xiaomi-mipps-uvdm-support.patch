@@ -1,0 +1,468 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Not-a-dude <honkhonkovic842@gmail.com>
+Date: Sat, 5 Dec 2026 18:40:00 +0700
+Subject: [PATCH] usb: typec: tcpm: add Xiaomi MiPPS UVDM authentication sysfs
+
+Xiaomi chargers such as the MDY-15-ET withhold PPS APDOs from their
+initial Source_Capabilities until the sink completes Xiaomi's SVID
+0x2717 Unstructured VDM (UVDM) handshake and requests Source_Capabilities
+again.
+
+Expose the xiaomi sysfs group (request_vdm_cmd, adapter_id, adapter_svid,
+pd_verifed, real_type, current_state) on TCPM ports that provide
+set_sink_limit, accept incoming 0x2717 UVDMs instead of returning
+NOT_SUPP, and issue PD_CTRL_GET_SOURCE_CAP when pd_verifed is asserted so
+TCPM renegotiates into PPS and enables the charge pump.
+
+Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
+---
+ drivers/usb/typec/tcpm/tcpm.c | 258 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 258 insertions(+)
+
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -11,6 +11,7 @@
+ #include <linux/hrtimer.h>
+ #include <linux/jiffies.h>
+ #include <linux/kernel.h>
++#include <linux/kobject.h>
+ #include <linux/kthread.h>
+ #include <linux/minmax.h>
+ #include <linux/module.h>
+@@ -23,6 +24,7 @@
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <linux/string_choices.h>
++#include <linux/unaligned.h>
+ #include <linux/usb.h>
+ #include <linux/usb/pd.h>
+ #include <linux/usb/pd_ado.h>
+@@ -145,6 +147,7 @@
+ 						\
+ 	S(GET_SINK_CAP),			\
+ 	S(GET_SINK_CAP_TIMEOUT),		\
++	S(SNK_GET_SOURCE_CAP),			\
+ 						\
+ 	S(ERROR_RECOVERY),			\
+ 	S(PORT_RESET),				\
+@@ -534,6 +537,19 @@
+ 	bool auto_pps_attempted;
+ 	unsigned int rx_msgid;
+ 
++	/* Xiaomi MiPPS UVDM authentication */
++	struct kobject mi_kobj;
++	bool mi_kobj_registered;
++	u32 mi_adapter_id;
++	u16 mi_adapter_svid;
++	u32 mi_ta_version;
++	int mi_ta_temp;
++	int mi_ta_voltage;
++	u32 mi_s_secret[4];
++	u32 mi_digest[4];
++	int mi_uvdm_state;
++	bool mi_pd_verified;
++
+ 	/* USB PD objects */
+ 	struct usb_power_delivery **pds;
+ 	struct pd_data **pd_list;
+@@ -1873,6 +1889,7 @@
+ 	port->partner_ident.id_header = vdo;
+ 	port->partner_ident.cert_stat = p[VDO_INDEX_CSTAT];
+ 	port->partner_ident.product = product;
++	port->mi_adapter_id = p[cnt - 1] & 0xffff;
+ 
+ 	if (port->partner)
+ 		typec_partner_set_identity(port->partner);
+@@ -1960,6 +1977,9 @@
+ 			goto abort;
+ 
+ 		pmdata->svids[pmdata->nsvids++] = svid;
++		if (rx_sop_type == TCPC_TX_SOP &&
++		    (svid == 0x2717 || !port->mi_adapter_svid))
++			port->mi_adapter_svid = svid;
+ 		tcpm_log(port, "SVID %d: 0x%x", pmdata->nsvids, svid);
+ 
+ 		svid = p[i] & 0xffff;
+@@ -1970,6 +1990,9 @@
+ 			goto abort;
+ 
+ 		pmdata->svids[pmdata->nsvids++] = svid;
++		if (rx_sop_type == TCPC_TX_SOP &&
++		    (svid == 0x2717 || !port->mi_adapter_svid))
++			port->mi_adapter_svid = svid;
+ 		tcpm_log(port, "SVID %d: 0x%x", pmdata->nsvids, svid);
+ 	}
+ 
+@@ -2556,6 +2579,60 @@
+ 			       enum pd_msg_request message,
+ 			       enum tcpm_ams ams);
+ 
++#define USB_PD_MI_SVID			0x2717
++#define USBPD_UVDM_SS_LEN		4
++#define USBPD_UVDM_VERIFIED_LEN		1
++#define USBPD_VDM_REQUEST		0x1
++#define MI_UVDM_HDR(svid, cmd0, cmd1) \
++	(((u32)(svid) << 16) | ((u32)(cmd0) << 8) | (u32)(cmd1))
++
++enum mi_uvdm_state {
++	MI_UVDM_DISCONNECT = 0,
++	MI_UVDM_CHARGER_VERSION = 1,
++	MI_UVDM_CHARGER_VOLTAGE = 2,
++	MI_UVDM_CHARGER_TEMP = 3,
++	MI_UVDM_SESSION_SEED = 4,
++	MI_UVDM_AUTHENTICATION = 5,
++	MI_UVDM_VERIFIED = 6,
++	MI_UVDM_REMOVE_COMPENSATION = 7,
++	MI_UVDM_CONNECT = 8,
++	MI_UVDM_NAN_ACK = 9,
++};
++
++static void tcpm_handle_mi_uvdm(struct tcpm_port *port, const u32 *p, int cnt)
++{
++	u32 cmd = p[0] & 0xff;
++	int num_vdos = cnt - 1;
++	const u32 *vdos = &p[1];
++	int i;
++
++	switch (cmd) {
++	case MI_UVDM_CHARGER_VERSION:
++		if (num_vdos >= 1)
++			port->mi_ta_version = vdos[0];
++		break;
++	case MI_UVDM_CHARGER_VOLTAGE:
++		if (num_vdos >= 1)
++			port->mi_ta_voltage = (vdos[0] & 0xffff) * 10 * 1000;
++		break;
++	case MI_UVDM_CHARGER_TEMP:
++		if (num_vdos >= 1)
++			port->mi_ta_temp = (vdos[0] & 0xffff) * 10;
++		break;
++	case MI_UVDM_SESSION_SEED:
++		for (i = 0; i < min(num_vdos, USBPD_UVDM_SS_LEN); i++)
++			port->mi_s_secret[i] = vdos[i];
++		break;
++	case MI_UVDM_AUTHENTICATION:
++		for (i = 0; i < min(num_vdos, USBPD_UVDM_SS_LEN); i++)
++			port->mi_digest[i] = vdos[i];
++		break;
++	default:
++		break;
++	}
++	port->mi_uvdm_state = cmd;
++}
++
+ static void tcpm_handle_vdm_request(struct tcpm_port *port,
+ 				    const __le32 *payload, int cnt,
+ 				    enum tcpm_transmit_type rx_sop_type)
+@@ -2585,7 +2662,10 @@
+ 		port->vdm_state = VDM_STATE_DONE;
+ 	}
+ 
+-	if (PD_VDO_SVDM(p[0]) && (adev || tcpm_vdm_ams(port) || port->nr_snk_vdo)) {
++	if (!PD_VDO_SVDM(p[0]) && PD_VDO_VID(p[0]) == USB_PD_MI_SVID &&
++	    port->tcpc->set_sink_limit) {
++		tcpm_handle_mi_uvdm(port, p, cnt);
++	} else if (PD_VDO_SVDM(p[0]) && (adev || tcpm_vdm_ams(port) || port->nr_snk_vdo)) {
+ 		/*
+ 		 * Here a SVDM is received (INIT or RSP or unknown). Set the vdm_sm_running in
+ 		 * advance because we are dropping the lock but may send VDMs soon.
+@@ -4947,6 +5027,15 @@
+ 	port->pd_capable = false;
+ 	port->pps_data.supported = false;
+ 	port->auto_pps_attempted = false;
++	port->mi_adapter_id = 0;
++	port->mi_adapter_svid = 0;
++	port->mi_ta_version = 0;
++	port->mi_ta_temp = 0;
++	port->mi_ta_voltage = 0;
++	memset(port->mi_s_secret, 0, sizeof(port->mi_s_secret));
++	memset(port->mi_digest, 0, sizeof(port->mi_digest));
++	port->mi_uvdm_state = MI_UVDM_DISCONNECT;
++	port->mi_pd_verified = false;
+ 	tcpm_set_partner_usb_comm_capable(port, false);
+ 
+ 	/*
+@@ -6316,6 +6405,12 @@
+ 		port->sink_cap_done = true;
+ 		tcpm_set_state(port, ready_state(port), 0);
+ 		break;
++	case SNK_GET_SOURCE_CAP:
++		if (tcpm_pd_send_control(port, PD_CTRL_GET_SOURCE_CAP, TCPC_TX_SOP))
++			tcpm_set_state(port, SNK_READY, 0);
++		else
++			tcpm_set_state(port, SNK_READY, PD_T_SENDER_RESPONSE);
++		break;
+ 	case ERROR_RECOVERY:
+ 		tcpm_swap_complete(port, -EPROTO);
+ 		tcpm_aug_supply_req_complete(port, -EPROTO);
+@@ -8548,6 +8643,240 @@
+ 	return HRTIMER_NORESTART;
+ }
+ 
++static int mi_hex_to_bytes(const char *str, u8 *out, size_t max_bytes)
++{
++	size_t len = strlen(str);
++	size_t i;
++
++	if (len > max_bytes * 2)
++		len = max_bytes * 2;
++
++	for (i = 0; i + 1 < len; i += 2) {
++		int hi = hex_to_bin(str[i]);
++		int lo = hex_to_bin(str[i + 1]);
++
++		if (hi < 0 || lo < 0)
++			return -EINVAL;
++		out[i / 2] = (hi << 4) | lo;
++	}
++
++	return len / 2;
++}
++
++static ssize_t request_vdm_cmd_show(struct kobject *kobj,
++				    struct kobj_attribute *attr, char *buf)
++{
++	struct tcpm_port *port = container_of(kobj, struct tcpm_port, mi_kobj);
++	int cmd;
++
++	mutex_lock(&port->lock);
++	cmd = port->mi_uvdm_state;
++	switch (cmd) {
++	case MI_UVDM_CHARGER_VERSION:
++		mutex_unlock(&port->lock);
++		return sysfs_emit(buf, "%d,%x\n", cmd, port->mi_ta_version);
++	case MI_UVDM_CHARGER_VOLTAGE:
++		mutex_unlock(&port->lock);
++		return sysfs_emit(buf, "%d,%d\n", cmd, port->mi_ta_voltage);
++	case MI_UVDM_CHARGER_TEMP:
++		mutex_unlock(&port->lock);
++		return sysfs_emit(buf, "%d,%d\n", cmd, port->mi_ta_temp);
++	case MI_UVDM_AUTHENTICATION: {
++		u32 d0 = port->mi_digest[0];
++		u32 d1 = port->mi_digest[1];
++		u32 d2 = port->mi_digest[2];
++		u32 d3 = port->mi_digest[3];
++
++		mutex_unlock(&port->lock);
++		return sysfs_emit(buf, "%d,%08x%08x%08x%08x\n",
++				  cmd, d0, d1, d2, d3);
++	}
++	default:
++		mutex_unlock(&port->lock);
++		return sysfs_emit(buf, "%d,Null\n", cmd);
++	}
++}
++
++static ssize_t request_vdm_cmd_store(struct kobject *kobj,
++				     struct kobj_attribute *attr,
++				     const char *buf, size_t count)
++{
++	struct tcpm_port *port = container_of(kobj, struct tcpm_port, mi_kobj);
++	char payload[65] = { };
++	u8 raw[32] = { };
++	u32 vdos[USBPD_UVDM_SS_LEN] = { };
++	u32 hdr;
++	int cmd, vdo_cnt = 0, i, ret;
++
++	if (sscanf(buf, "%d,%64s", &cmd, payload) < 1)
++		return -EINVAL;
++
++	switch (cmd) {
++	case MI_UVDM_CHARGER_VERSION:
++	case MI_UVDM_CHARGER_VOLTAGE:
++	case MI_UVDM_CHARGER_TEMP:
++		vdo_cnt = 0;
++		break;
++	case MI_UVDM_VERIFIED:
++	case MI_UVDM_REMOVE_COMPENSATION:
++		ret = mi_hex_to_bytes(payload, raw, 4);
++		if (ret < 4)
++			return -EINVAL;
++		vdos[0] = get_unaligned_le32(raw);
++		vdo_cnt = USBPD_UVDM_VERIFIED_LEN;
++		break;
++	case MI_UVDM_SESSION_SEED:
++	case MI_UVDM_AUTHENTICATION:
++		ret = mi_hex_to_bytes(payload, raw, 16);
++		if (ret < 16)
++			return -EINVAL;
++		for (i = 0; i < USBPD_UVDM_SS_LEN; i++)
++			vdos[i] = get_unaligned_be32(&raw[i * 4]);
++		vdo_cnt = USBPD_UVDM_SS_LEN;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	hdr = MI_UVDM_HDR(USB_PD_MI_SVID, USBPD_VDM_REQUEST, cmd);
++
++	mutex_lock(&port->lock);
++	if (!port->attached || !port->explicit_contract) {
++		mutex_unlock(&port->lock);
++		return -ENODEV;
++	}
++	if (port->state != SNK_READY || port->vdm_sm_running ||
++	    port->vdm_state > VDM_STATE_DONE) {
++		mutex_unlock(&port->lock);
++		return -EBUSY;
++	}
++	tcpm_queue_vdm(port, hdr, vdos, vdo_cnt, TCPC_TX_SOP);
++	mutex_unlock(&port->lock);
++
++	return count;
++}
++static struct kobj_attribute mi_attr_request_vdm_cmd = __ATTR_RW(request_vdm_cmd);
++
++static ssize_t adapter_id_show(struct kobject *kobj,
++			       struct kobj_attribute *attr, char *buf)
++{
++	struct tcpm_port *port = container_of(kobj, struct tcpm_port, mi_kobj);
++	u32 id;
++
++	mutex_lock(&port->lock);
++	id = port->mi_adapter_id;
++	mutex_unlock(&port->lock);
++	return sysfs_emit(buf, "%08x\n", id);
++}
++static struct kobj_attribute mi_attr_adapter_id = __ATTR_RO(adapter_id);
++
++static ssize_t adapter_svid_show(struct kobject *kobj,
++				 struct kobj_attribute *attr, char *buf)
++{
++	struct tcpm_port *port = container_of(kobj, struct tcpm_port, mi_kobj);
++	u16 svid;
++
++	mutex_lock(&port->lock);
++	svid = port->mi_adapter_svid;
++	mutex_unlock(&port->lock);
++	return sysfs_emit(buf, "%04x\n", svid);
++}
++static struct kobj_attribute mi_attr_adapter_svid = __ATTR_RO(adapter_svid);
++
++static ssize_t pd_verifed_show(struct kobject *kobj,
++			       struct kobj_attribute *attr, char *buf)
++{
++	struct tcpm_port *port = container_of(kobj, struct tcpm_port, mi_kobj);
++	bool verified;
++
++	mutex_lock(&port->lock);
++	verified = port->mi_pd_verified;
++	mutex_unlock(&port->lock);
++	return sysfs_emit(buf, "%d\n", verified ? 1 : 0);
++}
++
++static ssize_t pd_verifed_store(struct kobject *kobj,
++				struct kobj_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct tcpm_port *port = container_of(kobj, struct tcpm_port, mi_kobj);
++	int val, ret = 0;
++
++	if (kstrtoint(buf, 0, &val))
++		return -EINVAL;
++
++	mutex_lock(&port->lock);
++	port->mi_pd_verified = !!val;
++	if (port->mi_pd_verified && port->attached && port->explicit_contract) {
++		if (port->state != SNK_READY || port->ams != NONE_AMS) {
++			mutex_unlock(&port->lock);
++			return -EBUSY;
++		}
++		port->auto_pps_attempted = false;
++		port->upcoming_state = SNK_GET_SOURCE_CAP;
++		ret = tcpm_ams_start(port, GET_SOURCE_CAPABILITIES);
++		if (ret) {
++			port->upcoming_state = INVALID_STATE;
++			mutex_unlock(&port->lock);
++			return ret == -EAGAIN ? -EBUSY : ret;
++		}
++	}
++	mutex_unlock(&port->lock);
++
++	return count;
++}
++static struct kobj_attribute mi_attr_pd_verifed = __ATTR_RW(pd_verifed);
++
++static ssize_t real_type_show(struct kobject *kobj,
++			      struct kobj_attribute *attr, char *buf)
++{
++	struct tcpm_port *port = container_of(kobj, struct tcpm_port, mi_kobj);
++	const char *type = "Unknown";
++
++	mutex_lock(&port->lock);
++	if (port->pps_data.active || port->pps_data.supported)
++		type = "PD_PPS";
++	else if (port->pd_capable && port->explicit_contract)
++		type = "PD";
++	mutex_unlock(&port->lock);
++	return sysfs_emit(buf, "%s\n", type);
++}
++static struct kobj_attribute mi_attr_real_type = __ATTR_RO(real_type);
++
++static ssize_t current_state_show(struct kobject *kobj,
++				  struct kobj_attribute *attr, char *buf)
++{
++	struct tcpm_port *port = container_of(kobj, struct tcpm_port, mi_kobj);
++	const char *state;
++
++	mutex_lock(&port->lock);
++	state = tcpm_states[port->state];
++	mutex_unlock(&port->lock);
++	return sysfs_emit(buf, "%s\n", state);
++}
++static struct kobj_attribute mi_attr_current_state = __ATTR_RO(current_state);
++
++static struct attribute *tcpm_mi_attrs[] = {
++	&mi_attr_request_vdm_cmd.attr,
++	&mi_attr_adapter_id.attr,
++	&mi_attr_adapter_svid.attr,
++	&mi_attr_pd_verifed.attr,
++	&mi_attr_real_type.attr,
++	&mi_attr_current_state.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(tcpm_mi);
++
++static void tcpm_mi_kobj_release(struct kobject *kobj)
++{
++}
++
++static const struct kobj_type tcpm_mi_ktype = {
++	.sysfs_ops = &kobj_sysfs_ops,
++	.default_groups = tcpm_mi_groups,
++	.release = tcpm_mi_kobj_release,
++};
++
+ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
+ {
+ 	struct tcpm_port *port;
+@@ -8655,6 +8984,15 @@
+ 				      &tcpm_cable_ops);
+ 	port->registered = true;
+ 
++	if (port->tcpc->set_sink_limit) {
++		err = kobject_init_and_add(&port->mi_kobj, &tcpm_mi_ktype,
++					   &port->dev->kobj, "xiaomi");
++		if (err)
++			dev_warn(port->dev, "failed to create xiaomi sysfs: %d\n", err);
++		else
++			port->mi_kobj_registered = true;
++	}
++
+ 	mutex_lock(&port->lock);
+ 	tcpm_init(port);
+ 	mutex_unlock(&port->lock);
+@@ -8687,6 +9025,11 @@
+ 
+ 	tcpm_reset_port(port);
+ 
++	if (port->mi_kobj_registered) {
++		kobject_put(&port->mi_kobj);
++		port->mi_kobj_registered = false;
++	}
++
+ 	tcpm_port_unregister_pd(port);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(port->port_altmode); i++)
+--
+2.47.0

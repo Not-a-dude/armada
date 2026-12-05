@@ -44,6 +44,8 @@
 		qcom,step-charging-enable;
 		qcom,en-qc3-with-cp;
 		qcom,disable-suspend-on-collapse;
+		qcom,disable-sw-thermal-regulation;
+		qcom,disable-fcc-restriction;
 		qcom,charger-temp-max = <800>;
 		qcom,smb-temp-max = <800>;
 		qcom,fcc-step-delay-ms = <100>;
@@ -54,10 +56,9 @@
 			      <&pm6150_adc ADC5_USB_IN_I>,
 			      <&pm6150_adc ADC5_CHG_TEMP>,
 			      <&pm6150_adc ADC5_DIE_TEMP>,
-			      <&pm6150_adc ADC5_AMUX_THM3_100K_PU>,
 			      <&pm6150_adc ADC5_VPH_PWR>;
 		io-channel-names = "usb_in_voltage", "usb_in_current",
-				   "chg_temp", "die_temp", "conn_temp",
+				   "chg_temp", "die_temp",
 				   "vph_voltage";
 
 		qcom,fcc-max-ua = <5900000>;
@@ -288,11 +289,6 @@
 
 	channel@e {
 		reg = <ADC5_AMUX_THM2>;
-	};
-
-	channel@4f {
-		reg = <ADC5_AMUX_THM3_100K_PU>;
-		qcom,ratiometric;
 	};
 };
 

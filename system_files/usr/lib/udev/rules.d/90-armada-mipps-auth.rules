@@ -1,0 +1,4 @@
+SUBSYSTEM=="typec", KERNEL=="port*-partner", ACTION=="add", TAG+="systemd", ENV{SYSTEMD_WANTS}="armada-mipps-auth.service"
+SUBSYSTEM=="typec", KERNEL=="port*-partner", ACTION=="remove", RUN+="/usr/libexec/armada/armada-mipps-auth --clear"
+SUBSYSTEM=="power_supply", ENV{POWER_SUPPLY_NAME}=="usb", ACTION=="change", ENV{POWER_SUPPLY_ONLINE}=="1", RUN+="/usr/libexec/armada/armada-mipps-auth --usb-online-trigger"
+SUBSYSTEM=="power_supply", ENV{POWER_SUPPLY_NAME}=="usb", ACTION=="change", ENV{POWER_SUPPLY_ONLINE}=="0", RUN+="/usr/libexec/armada/armada-mipps-auth --clear"

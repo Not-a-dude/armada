@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Xiaomi MiPPS charger authentication daemon for Armada.
+#
+# Derived from xiaomi-mipps-auth by ianchb
+# (https://github.com/ianchb/xiaomi-mipps-auth) and liuqin-mipps-auth
+# (https://github.com/yzddmr6/xiaomipad-6pro-mainline).
+
+import argparse
+import errno
+import glob
+import hashlib
+import hmac
+import os
+import random
+import secrets
+import signal
+import subprocess
+import sys
+import time
+
+
+SEEDS = [
+    "d6e9770506c7f5f4df7a40008c7467b8",
+    "09604eb9ad37e17bd6b2a4f2a3515984",
+    "f6295ce3bde8678c9ffeab616098aba0",
+    "ae0c8ee9b05ba233799badcb9fa22b41",
+    "56b7470c9d6f22ca003e40326fa77eb5",
+    "6019b457cd77fd5fedffdc3d0ed06106",
+    "09e47c32760fb2facfc5843df0716465",
+    "a601934c1403bfd955ebd77f509ba17f",
+    "3e02b44e19dc24f438e62f026ade4aa7",
+    "343d6b41b900beb4c8bf0e8fa7df8c13",
+]
+
+KEYS = [
+    "5c4d4179da1501ed11747492e26083d96b8fbc73c82e7bdf5d3255c2a036a1dc",
+    "4554ea907fc3250d2078bd6277d6cf0cb823e62258d087378af29c466b101026",
+    "83d30625cb0f7ce6d49649ff4cfcf9cebe62469b57e31ba62d01de2810ff621a",
+    "a1447305166b4a786df5ddd707a8360a7328ced7038487607fa21128a15d1864",
+    "e4fb00afd15186af1a44502005d3d1b0b1e9d1a636a51c26349422e7dbadc273",
+    "46b8cae9a46a3254ee551282cf07b7bb6b2ef12bf615463c239bb63b984e42a9",
+    "eaf45b6ff3ccce769e82bd0b007b69c406a66b98f427a2bbe455d1ffcb1ecdcc",
+    "e787db568b7d704d29cc50a2bb1e971f6f1fd7fe9604deb4d4a1a7a72c63ff42",
+    "b5f704a75d0db54a0b5e731779949b321105adc9d5c0858c50efc9bf92892cf4",
+    "df47cc3249833bdefeb4a04a257489fc7500d827b2b66b2689bded7ffe49465e",
+]
+
+FG_KEYS = [
+    "45f0f5a023b09a7437d9b85a6ea2033539321d5437b9543f3f2292e0c966d675",
+    "02b3a85ea4c1a6db6fbd1fd5767c1a42314f37ba7c9460c9ed79a12bb2b5d99c",
+]
+
+XIAOMI_SVID = 0x2717
+STATE_DIR = "/run/armada-mipps-auth"
+USB_ONLINE_STATE_FILE = f"{STATE_DIR}/usb-online"
+VERIFIED_STATE_FILE = f"{STATE_DIR}/verified-attach"
+SYSTEMD_UNIT = "armada-mipps-auth.service"
+INITIAL_READY_POLL_SECONDS = 8
+ROLE_REQUEST_TIMEOUT = 8
+ROLE_REQUEST_DELAY = 0.07
+AUTH_ATTEMPTS = 3
+ANDROID_CMD_SETTLE = {
+    1: 0.005,
+    2: 0.005,
+    3: 0.005,
+    4: 0.500,
+    5: 0.500,
+    6: 0.005,
+}
+
+ACTIVE_ATTACH = None
+
+
+class UnsupportedChargerError(Exception):
+    pass
+
+
+class HostRoleError(UnsupportedChargerError):
+    """The Type-C port did not take the host data role required by Xiaomi UVDM."""
+
+
+def find_xiaomi_dir():
+    candidates = sorted(glob.glob("/sys/class/typec/port*/device/xiaomi"))
+    candidates += sorted(glob.glob("/sys/devices/platform/pmic-glink/*/xiaomi"))
+    candidates.append("/sys/class/qcom-battery")
+    for path in candidates:
+        if os.path.exists(os.path.join(path, "request_vdm_cmd")):
+            return path
+    raise FileNotFoundError("request_vdm_cmd sysfs node not found")
+
+
+def read_node(root, name):
+    with open(os.path.join(root, name), "r", encoding="ascii", errors="ignore") as f:
+        return f.read().strip().replace("\x00", "")
+
+
+def write_node(root, name, value):
+    with open(os.path.join(root, name), "w", encoding="ascii") as f:
+        f.write(value)
+        if not value.endswith("\n"):
+            f.write("\n")
+
+
+def write_node_retry(root, name, value, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        require_current_attach()
+        try:
+            write_node(root, name, value)
+            return
+        except OSError as e:
+            if e.errno != errno.EBUSY or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
+def write_node_if_present(root, name, value):
+    path = os.path.join(root, name)
+    if os.path.exists(path):
+        write_node(root, name, value)
+        return True
+    return False
+
+
+def find_power_supply(*names):
+    for name in names:
+        path = os.path.join("/sys/class/power_supply", name)
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def usb_is_online():
+    path = find_power_supply("usb", "qcom-battmgr-usb")
+    if not path:
+        return False
+    try:
+        return read_node(path, "online") == "1"
+    except OSError:
+        return False
+
+
+def wait_usb_online(timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if usb_is_online():
+            return True
+        time.sleep(0.05)
+    return usb_is_online()
+
+
+def find_typec_port():
+    for path in sorted(glob.glob("/sys/class/typec/port*")):
+        if os.path.exists(os.path.join(path, "data_role")):
+            return path
+    return None
+
+
+def current_attach_token():
+    for path in sorted(glob.glob("/sys/class/typec/port*-partner")):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        return f"{os.path.basename(path)}:{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}"
+    return None
+
+
+def require_current_attach():
+    if not ACTIVE_ATTACH or not usb_is_online() or current_attach_token() != ACTIVE_ATTACH:
+        raise UnsupportedChargerError("Type-C attach changed during authentication")
+
+
+def read_state_file(path):
+    try:
+        with open(path, "r", encoding="ascii", errors="ignore") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def write_state_file(path, value):
+    try:
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with open(path, "w", encoding="ascii") as f:
+            f.write(value + "\n")
+    except OSError as e:
+        print(f"warning: failed to write {path}: {e}", file=sys.stderr)
+
+
+def current_string_value(root, name):
+    path = os.path.join(root, name)
+    if not os.path.exists(path):
+        return None
+    try:
+        return read_node(root, name).strip()
+    except OSError:
+        return None
+
+
+def pd_verified(root):
+    return current_string_value(root, "pd_verifed") == "1"
+
+
+def clear_verdict(root):
+    write_node_if_present(root, "pd_verifed", "0")
+    write_state_file(VERIFIED_STATE_FILE, "none")
+
+
+def node_is_one(root, name):
+    return current_string_value(root, name) == "1"
+
+
+def verify_fuel_gauge_once(root, slave):
+    flag = "1" if slave else "0"
+    result_node = "slave_authentic" if slave else "authentic"
+    challenge = secrets.token_hex(32)
+
+    write_node(root, "verify_slave_flag", flag)
+    write_node(root, "verify_digest", challenge)
+    time.sleep(1.4)
+
+    bq_digest = read_node(root, "verify_digest")[:64].lower()
+    expected = [
+        hmac.new(bytes.fromhex(key), bytes.fromhex(challenge), hashlib.sha256).hexdigest()
+        for key in FG_KEYS
+    ]
+    ok = bq_digest in expected
+    write_node_if_present(root, result_node, "1" if ok else "0")
+    return ok
+
+
+def enable_battery_auth(root):
+    if not os.path.exists(os.path.join(root, "verify_digest")):
+        return
+    for slave in (False, True):
+        result_node = "slave_authentic" if slave else "authentic"
+        if node_is_one(root, result_node):
+            continue
+        for _ in range(10):
+            if verify_fuel_gauge_once(root, slave):
+                break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError(f"{result_node} digest verification failed")
+    time.sleep(0.5)
+
+
+def normalize_adapter_svid(val):
+    val = (val or "").strip().lower()
+    if not val:
+        return None
+    try:
+        return int(val.split()[0], 16)
+    except ValueError:
+        return None
+
+
+def current_adapter_svid(root):
+    return normalize_adapter_svid(current_string_value(root, "adapter_svid"))
+
+
+def normalize_adapter_id(val):
+    val = (val or "").strip().lower()[:8]
+    if len(val) == 8 and val != "00000000":
+        bytes.fromhex(val)
+        return val
+    return None
+
+
+def detect_adapter_id(root, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            adapter_id = normalize_adapter_id(current_string_value(root, "adapter_id"))
+            if adapter_id:
+                return adapter_id
+        except ValueError:
+            pass
+        time.sleep(0.05)
+    return None
+
+
+def should_skip_pdo2(root):
+    pdo2 = (current_string_value(root, "pdo2") or "").lower()
+    return len(pdo2) >= 8 and pdo2[:8] == "00000000"
+
+
+def vdm_state(root):
+    text = read_node(root, "request_vdm_cmd")
+    state, _, payload = text.partition(",")
+    return int(state), payload.strip()
+
+
+def wait_state(root, expected, timeout):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        require_current_attach()
+        last = vdm_state(root)
+        if last[0] == expected:
+            return last
+        time.sleep(0.02)
+    raise UnsupportedChargerError(f"timed out waiting for VDM state {expected}, last={last}")
+
+
+def send_vdm(root, cmd, payload="null", timeout=2.0, wait=True, settle=0.0):
+    write_node_retry(root, "request_vdm_cmd", f"{cmd},{payload}", timeout=timeout)
+    if not wait:
+        time.sleep(settle)
+        require_current_attach()
+        return vdm_state(root)
+    state = wait_state(root, cmd, timeout)
+    if settle:
+        time.sleep(settle)
+        state = vdm_state(root)
+    return state
+
+
+def request_host_data_role(port, timeout):
+    try:
+        write_node(port, "data_role", "host")
+    except OSError as e:
+        return 1, str(e)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        role = current_string_value(port, "data_role") or ""
+        if "[host]" in role:
+            return 0, ""
+        time.sleep(0.05)
+    return 1, "timed out waiting for host role"
+
+
+def wait_source_ready(root, previous_type=None):
+    deadline = time.monotonic() + INITIAL_READY_POLL_SECONDS
+    while True:
+        require_current_attach()
+        real_type = current_string_value(root, "real_type")
+        state = (current_string_value(root, "current_state") or "").upper()
+        pdo_pending = real_type == "PD_PPS" and should_skip_pdo2(root)
+        if real_type in ("PD", "PD_PPS") and state == "SNK_READY" and not pdo_pending:
+            if real_type != previous_type:
+                return real_type
+        time.sleep(0.1 if time.monotonic() < deadline else INITIAL_READY_POLL_SECONDS)
+
+
+def role_first_prelude(root):
+    require_current_attach()
+    adapter_svid = current_adapter_svid(root)
+    if adapter_svid not in (None, 0, XIAOMI_SVID):
+        print(f"role_first=skipped_non_xiaomi adapter_svid=0x{adapter_svid:04x}")
+        return False
+
+    enable_battery_auth(root)
+    require_current_attach()
+
+    port = find_typec_port()
+    if not port:
+        raise HostRoleError("no Type-C port for host role")
+    role = current_string_value(port, "data_role") or ""
+    if "[host]" not in role:
+        time.sleep(ROLE_REQUEST_DELAY)
+        require_current_attach()
+        rc, err = request_host_data_role(port, ROLE_REQUEST_TIMEOUT)
+        if rc:
+            raise HostRoleError(f"host role request failed: {err}")
+
+    # Wait briefly for SVID discovery if it was deferred until host role.
+    if current_adapter_svid(root) in (None, 0):
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if current_adapter_svid(root) == XIAOMI_SVID:
+                break
+            time.sleep(0.05)
+
+    adapter_svid = current_adapter_svid(root)
+    if adapter_svid != XIAOMI_SVID:
+        shown = "unknown" if adapter_svid is None else f"0x{adapter_svid:04x}"
+        print(f"role_first=skipped_non_xiaomi adapter_svid={shown}")
+        return False
+
+    print("role_first=proceed")
+    return True
+
+
+def unverified_adapter_allowed(root):
+    real_type = current_string_value(root, "real_type")
+    state = (current_string_value(root, "current_state") or "").upper()
+    return real_type == "PD_PPS" and state == "SNK_READY" and not should_skip_pdo2(root)
+
+
+def apply_verdict(root, args, pd_auth):
+    require_current_attach()
+    gate = pd_auth
+    if not gate and args.allow_unverified_adapter and unverified_adapter_allowed(root):
+        gate = True
+    if os.path.exists(os.path.join(root, "pd_verifed")):
+        write_node_retry(root, "pd_verifed", "1" if gate else "0", timeout=args.timeout)
+    print(f"pd_auth={1 if pd_auth else 0} pd_verifed={1 if gate else 0}")
+    if gate:
+        write_state_file(VERIFIED_STATE_FILE, f"{'mipps' if pd_auth else 'pps'} {ACTIVE_ATTACH}")
+    return gate
+
+
+def authenticate(root, args, last_attempt):
+    require_current_attach()
+    if not wait_usb_online(args.timeout):
+        return False
+    write_state_file(USB_ONLINE_STATE_FILE, "1")
+
+    seed_index = args.seed_index if args.seed_index is not None else random.randrange(len(SEEDS))
+    enable_battery_auth(root)
+
+    pd_auth = False
+    auth = ""
+    adapter_id = None
+    challenge = secrets.token_hex(16)
+    try:
+        if should_skip_pdo2(root):
+            raise UnsupportedChargerError("pdo2 reports no source PDO")
+        send_vdm(root, 1, timeout=args.timeout, settle=ANDROID_CMD_SETTLE[1])
+        send_vdm(root, 2, timeout=args.timeout, settle=ANDROID_CMD_SETTLE[2])
+        send_vdm(root, 3, timeout=args.timeout, settle=ANDROID_CMD_SETTLE[3])
+        send_vdm(root, 4, SEEDS[seed_index], timeout=args.timeout, settle=ANDROID_CMD_SETTLE[4])
+        _, auth = send_vdm(root, 5, challenge, timeout=args.timeout, settle=ANDROID_CMD_SETTLE[5])
+        adapter_id = detect_adapter_id(root, args.timeout)
+    except (UnsupportedChargerError, OSError) as e:
+        print(f"warning: adapter authentication unavailable: {e}", file=sys.stderr)
+
+    if adapter_id:
+        digest = hmac.new(
+            bytes.fromhex(KEYS[seed_index]),
+            bytes.fromhex(challenge + adapter_id),
+            hashlib.sha256,
+        ).hexdigest()
+        pd_auth = auth.lower()[:32] == digest[:32]
+        if not pd_auth:
+            print(
+                f"adapter auth mismatch: seed_index={seed_index} adapter_id={adapter_id} "
+                f"expected={digest[:32]} charger={auth[:32]}",
+                file=sys.stderr,
+            )
+        print(f"adapter_id={adapter_id}")
+
+    require_current_attach()
+    if not pd_auth and not last_attempt:
+        raise UnsupportedChargerError("adapter handshake did not authenticate")
+
+    pd_auth_payload = "01000000" if pd_auth else "00000000"
+    if adapter_id:
+        send_vdm(root, 7, pd_auth_payload, timeout=args.timeout, wait=False, settle=0.1)
+        send_vdm(root, 6, pd_auth_payload, timeout=args.timeout, wait=False, settle=0.02)
+
+    return apply_verdict(root, args, pd_auth)
+
+
+def authenticate_attach(root, args):
+    if not args.role_first:
+        return authenticate(root, args, last_attempt=True)
+
+    previous_type = None
+    while True:
+        contract = wait_source_ready(root, previous_type)
+        for attempt in range(1, AUTH_ATTEMPTS + 1):
+            try:
+                xiaomi = role_first_prelude(root)
+                if not xiaomi:
+                    return apply_verdict(root, args, pd_auth=False)
+                if authenticate(root, args, last_attempt=(attempt == AUTH_ATTEMPTS)):
+                    return True
+                break
+            except HostRoleError as e:
+                print(f"auth_attempt={attempt}/{AUTH_ATTEMPTS} failed: {e}", file=sys.stderr)
+                require_current_attach()
+                if attempt == AUTH_ATTEMPTS:
+                    return apply_verdict(root, args, pd_auth=False)
+                time.sleep(2 ** (attempt - 1))
+                contract = wait_source_ready(root)
+            except (UnsupportedChargerError, OSError, RuntimeError, ValueError) as e:
+                print(f"auth_attempt={attempt}/{AUTH_ATTEMPTS} failed: {e}", file=sys.stderr)
+                require_current_attach()
+                if attempt < AUTH_ATTEMPTS:
+                    time.sleep(2 ** (attempt - 1))
+                    contract = wait_source_ready(root)
+        if contract != "PD":
+            return False
+        previous_type = contract
+
+
+def auth_already_completed(root, token, allow_unverified):
+    if not pd_verified(root):
+        return False
+    proof = read_state_file(VERIFIED_STATE_FILE)
+    if proof == f"pps {token}":
+        return allow_unverified and unverified_adapter_allowed(root)
+    return proof == f"mipps {token}" and vdm_state(root)[0] in (6, 7)
+
+
+def start_systemd_unit(unit):
+    systemctl = "/usr/bin/systemctl" if os.path.exists("/usr/bin/systemctl") else "systemctl"
+    subprocess.run(
+        [systemctl, "--no-block", "start", unit],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=2,
+        check=True,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sysfs", help="directory containing request_vdm_cmd")
+    parser.add_argument("--seed-index", type=int, choices=range(10))
+    parser.add_argument("--role-first", action="store_true")
+    parser.add_argument("--allow-unverified-adapter", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--clear", action="store_true")
+    parser.add_argument("--usb-online-trigger", action="store_true")
+    parser.add_argument("--timeout", type=float, default=2.0)
+    args = parser.parse_args()
+
+    if args.clear:
+        try:
+            clear_verdict(args.sysfs or find_xiaomi_dir())
+        except FileNotFoundError:
+            pass
+        write_state_file(USB_ONLINE_STATE_FILE, "0")
+        return
+
+    if args.usb_online_trigger:
+        if read_state_file(USB_ONLINE_STATE_FILE) == "1":
+            return
+        start_systemd_unit(SYSTEMD_UNIT)
+        write_state_file(USB_ONLINE_STATE_FILE, "1")
+        return
+
+    root = args.sysfs or find_xiaomi_dir()
+    global ACTIVE_ATTACH
+    while True:
+        ACTIVE_ATTACH = current_attach_token()
+        if not ACTIVE_ATTACH or not usb_is_online():
+            clear_verdict(root)
+            return
+        keep_verdict = False
+        try:
+            if not args.force and auth_already_completed(root, ACTIVE_ATTACH, args.allow_unverified_adapter):
+                keep_verdict = True
+            else:
+                clear_verdict(root)
+                keep_verdict = authenticate_attach(root, args)
+        except UnsupportedChargerError as e:
+            print(f"auth_stopped={e}")
+        finally:
+            if not (keep_verdict and usb_is_online() and current_attach_token() == ACTIVE_ATTACH):
+                clear_verdict(root)
+        if current_attach_token() == ACTIVE_ATTACH or not usb_is_online():
+            return
+
+
+if __name__ == "__main__":
+    def interrupted(signum, _frame):
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+    try:
+        main()
+    except UnsupportedChargerError as e:
+        print(f"MiPPS auth skipped: {e}")
+        sys.exit(0)
+    except Exception as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(1)
