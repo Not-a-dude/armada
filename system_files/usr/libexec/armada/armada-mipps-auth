@@ -497,7 +497,7 @@ def auth_already_completed(root, token, allow_unverified):
     proof = read_state_file(VERIFIED_STATE_FILE)
     if proof == f"pps {token}":
         return allow_unverified and unverified_adapter_allowed(root)
-    return proof == f"mipps {token}" and vdm_state(root)[0] in (6, 7)
+    return proof == f"mipps {token}"
 
 
 def start_systemd_unit(unit):

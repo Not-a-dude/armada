@@ -14,15 +14,18 @@ set_sink_limit, accept incoming 0x2717 UVDMs instead of returning
 NOT_SUPP, and issue PD_CTRL_GET_SOURCE_CAP when pd_verifed is asserted so
 TCPM renegotiates into PPS and enables the charge pump.
 
+Also send a periodic PPS keepalive Request every 8 s while PPS is active
+on set_sink_limit ports so the PPS source does not trigger tPPSTimeout
+Hard Resets.
+
 Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
 ---
- drivers/usb/typec/tcpm/tcpm.c | 258 ++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 258 insertions(+)
+ drivers/usb/typec/tcpm/tcpm.c | 305 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 305 insertions(+)
 
 --- a/drivers/usb/typec/tcpm/tcpm.c
 +++ b/drivers/usb/typec/tcpm/tcpm.c
-@@ -11,6 +11,8 @@
-+#include <linux/hex.h>
+@@ -11,6 +11,7 @@
  #include <linux/hrtimer.h>
  #include <linux/jiffies.h>
  #include <linux/kernel.h>
@@ -46,7 +49,7 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
  						\
  	S(ERROR_RECOVERY),			\
  	S(PORT_RESET),				\
-@@ -534,6 +537,19 @@
+@@ -534,6 +537,23 @@
  	bool auto_pps_attempted;
  	unsigned int rx_msgid;
  
@@ -63,10 +66,22 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
 +	int mi_uvdm_state;
 +	bool mi_pd_verified;
 +
++	/* PPS keepalive timer for sink-driven PPS */
++	struct hrtimer pps_keepalive_timer;
++	struct kthread_work pps_keepalive_work;
++
  	/* USB PD objects */
  	struct usb_power_delivery **pds;
  	struct pd_data **pd_list;
-@@ -1873,6 +1889,7 @@
+@@ -1575,6 +1595,7 @@
+ 		hrtimer_start(&port->send_discover_timer, ms_to_ktime(delay_ms), HRTIMER_MODE_REL);
+ 	} else {
+ 		hrtimer_cancel(&port->send_discover_timer);
++	hrtimer_cancel(&port->pps_keepalive_timer);
+ 		kthread_queue_work(port->wq, &port->send_discover_work);
+ 	}
+ }
+@@ -1873,6 +1894,7 @@
  	port->partner_ident.id_header = vdo;
  	port->partner_ident.cert_stat = p[VDO_INDEX_CSTAT];
  	port->partner_ident.product = product;
@@ -74,7 +89,7 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
  
  	if (port->partner)
  		typec_partner_set_identity(port->partner);
-@@ -1960,6 +1977,9 @@
+@@ -1960,6 +1982,9 @@
  			goto abort;
  
  		pmdata->svids[pmdata->nsvids++] = svid;
@@ -84,7 +99,7 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
  		tcpm_log(port, "SVID %d: 0x%x", pmdata->nsvids, svid);
  
  		svid = p[i] & 0xffff;
-@@ -1970,6 +1990,9 @@
+@@ -1970,6 +1995,9 @@
  			goto abort;
  
  		pmdata->svids[pmdata->nsvids++] = svid;
@@ -94,7 +109,7 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
  		tcpm_log(port, "SVID %d: 0x%x", pmdata->nsvids, svid);
  	}
  
-@@ -2556,6 +2579,60 @@
+@@ -2556,6 +2584,60 @@
  			       enum pd_msg_request message,
  			       enum tcpm_ams ams);
  
@@ -155,7 +170,7 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
  static void tcpm_handle_vdm_request(struct tcpm_port *port,
  				    const __le32 *payload, int cnt,
  				    enum tcpm_transmit_type rx_sop_type)
-@@ -2585,7 +2662,10 @@
+@@ -2585,7 +2667,10 @@
  		port->vdm_state = VDM_STATE_DONE;
  	}
  
@@ -167,7 +182,7 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
  		/*
  		 * Here a SVDM is received (INIT or RSP or unknown). Set the vdm_sm_running in
  		 * advance because we are dropping the lock but may send VDMs soon.
-@@ -4947,6 +5027,15 @@
+@@ -4947,6 +5032,16 @@
  	port->pd_capable = false;
  	port->pps_data.supported = false;
  	port->auto_pps_attempted = false;
@@ -180,10 +195,24 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
 +	memset(port->mi_digest, 0, sizeof(port->mi_digest));
 +	port->mi_uvdm_state = MI_UVDM_DISCONNECT;
 +	port->mi_pd_verified = false;
++	hrtimer_cancel(&port->pps_keepalive_timer);
  	tcpm_set_partner_usb_comm_capable(port, false);
  
  	/*
-@@ -6316,6 +6405,12 @@
+@@ -5850,6 +5945,12 @@
+ 			port->send_discover_prime = false;
+ 		}
+ 
++		if (port->tcpc->set_sink_limit && port->pps_data.active)
++			hrtimer_start(&port->pps_keepalive_timer,
++				      ms_to_ktime(8000), HRTIMER_MODE_REL);
++		else
++			hrtimer_cancel(&port->pps_keepalive_timer);
++
+ 		power_supply_changed(port->psy);
+ 		break;
+ 
+@@ -6316,6 +6417,12 @@
  		port->sink_cap_done = true;
  		tcpm_set_state(port, ready_state(port), 0);
  		break;
@@ -196,7 +225,48 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
  	case ERROR_RECOVERY:
  		tcpm_swap_complete(port, -EPROTO);
  		tcpm_aug_supply_req_complete(port, -EPROTO);
-@@ -8548,6 +8643,240 @@
+@@ -8539,6 +8646,40 @@
+ 	return HRTIMER_NORESTART;
+ }
+ 
++static void tcpm_pps_keepalive_work(struct kthread_work *work)
++{
++	struct tcpm_port *port = container_of(work, struct tcpm_port,
++					      pps_keepalive_work);
++
++	mutex_lock(&port->lock);
++	if (port->attached && port->pps_data.active && port->tcpc->set_sink_limit) {
++		if (port->state == SNK_READY && port->ams == NONE_AMS &&
++		    !port->vdm_sm_running) {
++			port->upcoming_state = SNK_NEGOTIATE_PPS_CAPABILITIES;
++			if (tcpm_ams_start(port, POWER_NEGOTIATION)) {
++				port->upcoming_state = INVALID_STATE;
++				hrtimer_start(&port->pps_keepalive_timer,
++					      ms_to_ktime(1000),
++					      HRTIMER_MODE_REL);
++			}
++		} else {
++			hrtimer_start(&port->pps_keepalive_timer,
++				      ms_to_ktime(1000), HRTIMER_MODE_REL);
++		}
++	}
++	mutex_unlock(&port->lock);
++}
++
++static enum hrtimer_restart pps_keepalive_timer_handler(struct hrtimer *timer)
++{
++	struct tcpm_port *port = container_of(timer, struct tcpm_port,
++					      pps_keepalive_timer);
++
++	if (port->registered)
++		kthread_queue_work(port->wq, &port->pps_keepalive_work);
++	return HRTIMER_NORESTART;
++}
++
+ static enum hrtimer_restart send_discover_timer_handler(struct hrtimer *timer)
+ {
+ 	struct tcpm_port *port = container_of(timer, struct tcpm_port, send_discover_timer);
+@@ -8548,6 +8689,240 @@
  	return HRTIMER_NORESTART;
  }
  
@@ -437,7 +507,24 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
  struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
  {
  	struct tcpm_port *port;
-@@ -8655,6 +8984,15 @@
+@@ -8579,6 +8954,7 @@
+ 	kthread_init_work(&port->event_work, tcpm_pd_event_handler);
+ 	kthread_init_work(&port->enable_frs, tcpm_enable_frs_work);
+ 	kthread_init_work(&port->send_discover_work, tcpm_send_discover_work);
++	kthread_init_work(&port->pps_keepalive_work, tcpm_pps_keepalive_work);
+ 	hrtimer_setup(&port->state_machine_timer, state_machine_timer_handler, CLOCK_MONOTONIC,
+ 		      HRTIMER_MODE_REL);
+ 	hrtimer_setup(&port->vdm_state_machine_timer, vdm_state_machine_timer_handler,
+@@ -8587,6 +8963,8 @@
+ 		      HRTIMER_MODE_REL);
+ 	hrtimer_setup(&port->send_discover_timer, send_discover_timer_handler, CLOCK_MONOTONIC,
+ 		      HRTIMER_MODE_REL);
++	hrtimer_setup(&port->pps_keepalive_timer, pps_keepalive_timer_handler, CLOCK_MONOTONIC,
++		      HRTIMER_MODE_REL);
+ 
+ 	spin_lock_init(&port->pd_event_lock);
+ 
+@@ -8655,6 +9033,15 @@
  				      &tcpm_cable_ops);
  	port->registered = true;
  
@@ -453,7 +540,7 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
  	mutex_lock(&port->lock);
  	tcpm_init(port);
  	mutex_unlock(&port->lock);
-@@ -8687,6 +9025,11 @@
+@@ -8687,6 +9074,11 @@
  
  	tcpm_reset_port(port);
  
