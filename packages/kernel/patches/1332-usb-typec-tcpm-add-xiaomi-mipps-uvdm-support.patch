@@ -21,7 +21,8 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
 
 --- a/drivers/usb/typec/tcpm/tcpm.c
 +++ b/drivers/usb/typec/tcpm/tcpm.c
-@@ -11,6 +11,7 @@
+@@ -11,6 +11,8 @@
++#include <linux/hex.h>
  #include <linux/hrtimer.h>
  #include <linux/jiffies.h>
  #include <linux/kernel.h>
