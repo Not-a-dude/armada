@@ -58,7 +58,6 @@
 			gpios = <&pm6150l_gpios 2 GPIO_ACTIVE_LOW>;
 			debounce-interval = <15>;
 			linux,can-disable;
-			wakeup-source;
 		};
 	};
 
@@ -659,14 +658,9 @@
 		};
 
 		pinconf-rts {
-			/*
-			 * Configure pull-down on RTS. As RTS is active low
-			 * signal, pull it low to indicate the BT SoC that it
-			 * can wakeup the system anytime from suspend state by
-			 * pulling RX low (by sending wakeup bytes).
-			 */
+			/* Keep RTS deasserted (high) during sleep so BT does not wake the host. */
 			pins = "gpio39";
-			bias-pull-down;
+			bias-pull-up;
 		};
 
 		pinconf-tx {
@@ -1035,10 +1029,6 @@
 };
 
 &uart3 {
-	/delete-property/interrupts;
-	interrupts-extended = <&intc GIC_SPI 604 IRQ_TYPE_LEVEL_HIGH>,
-				<&tlmm 41 IRQ_TYPE_EDGE_FALLING>;
-
 	pinctrl-names = "default", "sleep";
 	pinctrl-1 = <&qup_uart3_sleep>;
 
