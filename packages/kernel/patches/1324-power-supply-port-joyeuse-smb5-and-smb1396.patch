@@ -12685,7 +12685,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +MODULE_LICENSE("GPL v2");
 --- /dev/null
 +++ b/drivers/power/supply/qcom-joyeuse/smb5-lib.c
-@@ -0,0 +1,9546 @@
+@@ -0,0 +1,9550 @@
 +/* Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
 + * Copyright (C) 2020 XiaoMi, Inc.
 + *
