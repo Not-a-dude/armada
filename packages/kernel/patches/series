@@ -413,3 +413,4 @@ v2_20260420_neil_armstrong_arm64_qcom_sm8650_misc_enhancements.patch
 1330-fastrpc-send-all-create-attr-arguments.patch
 1331-fastrpc-fallback-to-legacy-static-memory-mapping.patch
 1332-usb-typec-tcpm-add-xiaomi-mipps-uvdm-support.patch
+1333-power-supply-qcom-qg-use-s7-pon-ocv-and-sdam-valid.patch

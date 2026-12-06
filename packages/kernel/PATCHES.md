@@ -1450,3 +1450,8 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   source: armada
   upstream: local
   notes: Exposes Xiaomi SVID 0x2717 UVDM authentication sysfs on TCPM ports with set_sink_limit and re-queries Source_Capabilities when pd_verifed is asserted.
+
+- `patches/1333-power-supply-qcom-qg-use-s7-pon-ocv-and-sdam-valid.patch`
+  source: armada
+  upstream: local
+  notes: Initializes qcom_qg SOC from hardware S7_PON_OCV, validates QG_SDAM_VALID_OFFSET on boot, and widens the live OCV IR drop clamp.

@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Not-a-dude <honkhonkovic842@gmail.com>
+Date: Sun, 6 Dec 2026 21:24:00 +0700
+Subject: [PATCH] power: supply: qcom_qg: use S7_PON_OCV and SDAM_VALID at boot
+
+qcom_qg previously initialized soc_centi from compute_live_ocv() with a
+150 mV IR clamp and accepted QG_SDAM_SOC_OFFSET without checking
+QG_SDAM_VALID_OFFSET. When booting directly onto a fast charger after an
+empty-battery cutoff, charging current raises VBAT above 4.0 V so the
+clamped live OCV overestimates SOC, matches stale SDAM SOC, and latches
+the wrong percentage.
+
+Use the PMIC hardware S7_PON_OCV register (0x70) for initial SOC lookup,
+widen the live OCV IR clamp to +/-500 mV, require QG_SDAM_VALID_OFFSET=1
+to reuse shutdown SOC, clear SDAM_VALID after boot initialization, and
+set SDAM_VALID=1 only on clean shutdown.
+
+Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
+---
+ drivers/power/supply/qcom_qg.c | 25 ++++++++++++++++++++++---
+ 1 file changed, 22 insertions(+), 3 deletions(-)
+
+--- a/drivers/power/supply/qcom_qg.c
++++ b/drivers/power/supply/qcom_qg.c
+@@ -32,6 +32,7 @@
+ #define QG_ADC_IBAT_10A			0x04
+ #define QG_DATA_CTL2_REG		0x42
+ #define QG_BURST_AVG_HOLD_BIT		BIT(0)
++#define QG_S7_PON_OCV_V_DATA0_REG	0x70 /* 2-byte 0x70-0x71 */
+ #define QG_S2_NORMAL_AVG_V_DATA0_REG	0x80 /* 2-byte 0x80-0x81 */
+ #define QG_S2_NORMAL_AVG_I_DATA0_REG	0x82 /* 2-byte 0x82-0x83 */
+ #define QG_LAST_ADC_V_DATA0_REG		0xc0 /* 2-byte 0xc0-0xc1 */
+@@ -322,7 +323,7 @@
+ 				: lerp_s32(temp_dc, t_lo, t_hi, r_lo, r_hi);
+ 
+ 	drop_uv = ((s64)i_ua_qg_raw * (s64)r_mohm) / 1000;
+-	drop_uv = clamp_val(drop_uv, -150000, 150000);
++	drop_uv = clamp_val(drop_uv, -500000, 500000);
+ 	ocv_uv = (s64)v_now_uv + drop_uv;
+ 
+ 	if (ocv_uv < 3000000)
+@@ -781,12 +782,25 @@
+ 
+ 	mutex_lock(&chip->soc_lock);
+ 	if (chip->soc_centi < 0) {
+-		chip->soc_centi = ocv_soc;
++		int pon_uv = 0, init_ocv_soc = ocv_soc;
++		u8 sdam_valid = 0, zero = 0;
++
++		if (!qcom_qg_get_voltage(chip, QG_S7_PON_OCV_V_DATA0_REG, &pon_uv) &&
++		    pon_uv >= 2500000 && pon_uv <= 4500000)
++			init_ocv_soc = qcom_qg_soc_from_ocv(chip, pon_uv / 1000, t_dc);
++
++		chip->soc_centi = init_ocv_soc;
+ 		chip->eta_current_ua = i_now;
+-		if (nvmem_device_read(chip->sdam, QG_SDAM_SOC_OFFSET,
++		if (chip->sdam &&
++		    nvmem_device_read(chip->sdam, QG_SDAM_VALID_OFFSET,
++				      1, &sdam_valid) == 1 && sdam_valid == 1 &&
++		    nvmem_device_read(chip->sdam, QG_SDAM_SOC_OFFSET,
+ 				      1, &stored_soc) == 1 && stored_soc <= 100 &&
+-		    abs(stored_soc * 100 - ocv_soc) <= 1500)
++		    abs(stored_soc * 100 - init_ocv_soc) <= 1500)
+ 			chip->soc_centi = stored_soc * 100;
++		if (chip->sdam)
++			nvmem_device_write(chip->sdam, QG_SDAM_VALID_OFFSET,
++					   1, &zero);
+ 		chip->saved_soc = -1;
+ 	} else if (chip->last_sample_s && now > chip->last_sample_s) {
+ 		int centipct_ua_s = div_s64((s64)chip->full_uah * 3600, 10000);
+@@ -1297,7 +1311,11 @@
+ 		qcom_qg_update_cycles(chip, POWER_SUPPLY_STATUS_NOT_CHARGING, true);
+ 	soc = chip->reported_soc;
+ 	nvmem_device_write(chip->sdam, QG_SDAM_SOC_OFFSET, 1, &soc);
+-	if (!chip->joyeuse) {
++	if (chip->joyeuse) {
++		u8 one = 1;
++
++		nvmem_device_write(chip->sdam, QG_SDAM_VALID_OFFSET, 1, &one);
++	} else {
+ 		u8 zero = 0;
+ 
+ 		nvmem_device_write(chip->sdam, QG_SDAM_VALID_OFFSET, 1, &zero);
+--
+2.47.0
