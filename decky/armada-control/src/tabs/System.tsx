@@ -2,7 +2,7 @@ import { toaster } from "@decky/api";
 import { PanelSection } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
-import { getConfig, getDeviceConfig, setSleepMode as applySleepMode, setChargingFanPwm as applyChargingFanPwm } from "../backend";
+import { getConfig, getDeviceConfig, setSleepMode as applySleepMode, setChargingFanPwm as applyChargingFanPwm, setBypassCharging as applyBypassCharging } from "../backend";
 import { ConfigSection } from "../components/ConfigSection";
 import type { ConfigSectionState } from "../hooks/useConfigSection";
 import { hasDeviceConfig, hasExperimentalConfig } from "../lib/configSections";
@@ -16,6 +16,7 @@ import { percentToPwm, pwmToPercent } from "../lib/fanCurve";
 import type { Config } from "../types";
 
 const saveSleepMode = createConfigMutation("sleepMode", applySleepMode, { read: getConfig });
+const saveBypassCharging = createConfigMutation("bypassCharging", applyBypassCharging, { read: getDeviceConfig });
 
 export function System({ config, setConfig, deviceState }: {
   config: Config;
@@ -76,15 +77,22 @@ export function System({ config, setConfig, deviceState }: {
         {device.panelCalibrationSupported && <PanelSection title={t("settings.display")}>
           <PanelCalibration supported={device.panelCalibrationSupported} />
         </PanelSection>}
-        {device.chargingFanSupported && <PanelSection title={t("settings.charging")}>
-          <SliderEdit
+        {(device.chargingFanSupported || device.bypassChargingSupported) && <PanelSection title={t("settings.charging")}>
+          {device.bypassChargingSupported && <ToggleRow
+            label={t("settings.bypassCharging")}
+            description={t("settings.bypassChargingDescription")}
+            value={device.bypassCharging}
+            bottomSeparator={device.chargingFanSupported ? "standard" : "none"}
+            onChange={value => saveBypassCharging(config, setConfig, value, error => toaster.toast({ title: t("settings.bypassChargingError"), body: String(error) }))}
+          />}
+          {device.chargingFanSupported && <SliderEdit
             label={t("settings.chargingFanSpeed")}
             value={pwmToPercent(device.chargingFanPwm)}
             renderValue={value => percent.format(value / 100)}
             bottomSeparator="none"
             min={0} max={100} step={1}
             onChange={(value) => setChargingFanPwm(percentToPwm(value))}
-          />
+          />}
         </PanelSection>}
       </>}
     </ConfigSection>

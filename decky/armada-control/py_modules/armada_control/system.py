@@ -465,3 +465,26 @@ def freq_limits(env=None, sysfs=Path("/sys")):
 
 def restart_game_mode():
     return bool(call("restart_game_mode").get("ok"))
+
+
+def bypass_charging_state(sysfs=Path("/sys")):
+    root = sysfs / "class" / "power_supply"
+    if not root.is_dir():
+        return {"supported": False, "enabled": False}
+    supported = False
+    enabled = False
+    for path in sorted(root.glob("*/charge_behaviour")):
+        try:
+            tokens = path.read_text(encoding="utf-8").split()
+        except OSError:
+            continue
+        if "inhibit-charge" not in {token.strip("[]") for token in tokens}:
+            continue
+        supported = True
+        if "[inhibit-charge]" in tokens:
+            enabled = True
+    return {"supported": supported, "enabled": enabled}
+
+
+def set_bypass_charging(enabled):
+    return bool(call("set_bypass_charging", enabled=bool(enabled)).get("enabled"))

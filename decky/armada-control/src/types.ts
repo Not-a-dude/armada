@@ -201,6 +201,8 @@ export interface DeviceConfig {
   panelCalibrationSupported: boolean;
   chargingFanSupported: boolean;
   chargingFanPwm: number;
+  bypassChargingSupported: boolean;
+  bypassCharging: boolean;
 }
 
 export interface ExperimentalConfig {

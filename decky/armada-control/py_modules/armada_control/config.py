@@ -8,6 +8,7 @@ from .system import (
     abl_version,
     bottom_screen_status,
     bottom_screen_enabled,
+    bypass_charging_state,
     device_env,
     freq_limits,
     gyro_state,
@@ -85,10 +86,13 @@ def build_device_config(power=None):
         panel_supported = bool(panel_calibration().get("supported"))
     except (RuntimeError, OSError, ValueError):
         panel_supported = False
+    bypass = bypass_charging_state()
     return {
         "panelCalibrationSupported": panel_supported,
         "chargingFanPwm": int(power["fan"].get("charging_pwm", 0)),
         "chargingFanSupported": charging_fan_supported(),
+        "bypassChargingSupported": bool(bypass["supported"]),
+        "bypassCharging": bool(bypass["enabled"]),
     }
 
 

@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Not-a-dude <honkhonkovic842@gmail.com>
+Date: Sun, 6 Dec 2026 22:10:00 +0700
+Subject: [PATCH] power: supply: qcom_pm8150b_charger: add charge_behaviour support
+
+Expose POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR with auto and inhibit-charge
+modes on the SMB5 charger power supply. Inhibit-charge clears
+CHARGING_ENABLE_CMD_BIT (0x42 bit 0) to disable battery charging in
+hardware while keeping USBIN powering VSYS, and combines with the
+existing joyeuse JEITA suspend gate.
+
+Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
+---
+ drivers/power/supply/qcom_pm8150b_charger.c | 37 +++++++++++++++++++--
+ 1 file changed, 33 insertions(+), 4 deletions(-)
+
+--- a/drivers/power/supply/qcom_pm8150b_charger.c
++++ b/drivers/power/supply/qcom_pm8150b_charger.c
+@@ -330,6 +330,7 @@
+ 	int battery_temp_decic;
+ 	int battery_voltage_uv;
+ 	bool jeita_suspend;
++	bool charge_inhibit;
+ 
+ 	struct delayed_work status_change_work;
+ 	struct delayed_work battery_policy_work;
+@@ -397,6 +398,7 @@
+ 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
+ 	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT,
+ 	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+ 	POWER_SUPPLY_PROP_CURRENT_NOW,
+ 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+ 	POWER_SUPPLY_PROP_STATUS,
+@@ -615,6 +617,16 @@
+ 				  FLOAT_VOLTAGE_SETTING_MASK, val_raw);
+ }
+ 
++static int smb5_update_charging_enable(struct smb5_chip *chip)
++{
++	bool enable = !chip->charge_inhibit && !(chip->joyeuse && chip->jeita_suspend);
++
++	return regmap_update_bits(chip->regmap,
++				  chip->base + CHARGING_ENABLE_CMD,
++				  CHARGING_ENABLE_CMD_BIT,
++				  enable ? CHARGING_ENABLE_CMD_BIT : 0);
++}
++
+ static int smb5_apply_thermal_limit(struct smb5_chip *chip)
+ {
+ 	u32 fcc = chip->fcc_max_ua;
+@@ -638,10 +650,7 @@
+ 		rc = smb5_set_float_voltage(chip, chip->jeita_fv_uv);
+ 		if (rc)
+ 			return rc;
+-		rc = regmap_update_bits(chip->regmap,
+-				chip->base + CHARGING_ENABLE_CMD,
+-				CHARGING_ENABLE_CMD_BIT,
+-				chip->jeita_suspend ? 0 : CHARGING_ENABLE_CMD_BIT);
++		rc = smb5_update_charging_enable(chip);
+ 		if (rc)
+ 			return rc;
+ 	}
+@@ -904,6 +913,11 @@
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX:
+ 		val->intval = chip->thermal_levels;
+ 		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		val->intval = chip->charge_inhibit ?
++			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
++			POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
++		return 0;
+ 	case POWER_SUPPLY_PROP_CURRENT_NOW:
+ 		{
+ 			int ret = smb5_get_iio_chan(chip, chip->usb_in_i_chan,
+@@ -981,6 +995,18 @@
+ 		if (!rc)
+ 			power_supply_changed(chip->chg_psy);
+ 		return rc;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		if (val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
++		    val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
++			return -EINVAL;
++		mutex_lock(&chip->lock);
++		chip->charge_inhibit =
++			(val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
++		rc = smb5_update_charging_enable(chip);
++		mutex_unlock(&chip->lock);
++		if (!rc)
++			power_supply_changed(chip->chg_psy);
++		return rc;
+ 	default:
+ 		dev_err(chip->dev, "No setter for property: %d\n", psp);
+ 		return -EINVAL;
+@@ -995,6 +1021,7 @@
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+ 		return 1;
+ 	default:
+ 		return 0;
+@@ -1070,6 +1097,8 @@
+ static const struct power_supply_desc smb5_psy_desc = {
+ 	.name = "pmi8998_charger",
+ 	.type = POWER_SUPPLY_TYPE_USB,
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
+ 	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_SDP) |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
+ 		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |

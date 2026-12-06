@@ -998,6 +998,42 @@ def action_restart_game_mode(request):
     return {"ok": True}
 
 
+def charge_behaviour_paths():
+    root = Path("/sys/class/power_supply")
+    if not root.is_dir():
+        return []
+    paths = []
+    for path in sorted(root.glob("*/charge_behaviour")):
+        try:
+            tokens = path.read_text(encoding="utf-8").split()
+        except OSError:
+            continue
+        if "inhibit-charge" in {token.strip("[]") for token in tokens}:
+            paths.append((path, tokens))
+    return paths
+
+
+def bypass_charging_state():
+    paths = charge_behaviour_paths()
+    return {
+        "supported": bool(paths),
+        "enabled": any("[inhibit-charge]" in tokens for _, tokens in paths),
+    }
+
+
+def action_set_bypass_charging(request):
+    enabled = request.get("enabled")
+    if not isinstance(enabled, bool):
+        raise ValueError("invalid bypass charging state")
+    paths = charge_behaviour_paths()
+    if not paths:
+        raise RuntimeError("Bypass charging is not supported on this device")
+    value = "inhibit-charge\n" if enabled else "auto\n"
+    for path, _ in paths:
+        path.write_text(value, encoding="utf-8")
+    return bypass_charging_state()
+
+
 ACTIONS = {
     "get_swipe_gestures_enabled": action_get_swipe_gestures_enabled,
     "set_swipe_gestures_enabled": action_set_swipe_gestures_enabled,
@@ -1023,6 +1059,7 @@ ACTIONS = {
     "get_desktop_mode": action_get_desktop_mode,
     "set_desktop_mode": action_set_desktop_mode,
     "set_sleep_mode": action_set_sleep_mode,
+    "set_bypass_charging": action_set_bypass_charging,
     "write_config": action_write_config,
     "reapply_perf": action_reapply_perf,
     "reload_input_ranges": action_reload_input_ranges,

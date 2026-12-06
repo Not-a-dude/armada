@@ -1455,3 +1455,8 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   source: armada
   upstream: local
   notes: Initializes qcom_qg SOC from hardware S7_PON_OCV, validates QG_SDAM_VALID_OFFSET on boot, and widens the live OCV IR drop clamp.
+
+- `patches/1334-power-supply-qcom-pm8150b-charge-behaviour.patch`
+  source: armada
+  upstream: local
+  notes: Exposes POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR (auto and inhibit-charge) on qcom_pm8150b_charger using CHARGING_ENABLE_CMD_BIT for hardware charge bypass.

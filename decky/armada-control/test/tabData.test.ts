@@ -7,7 +7,7 @@ import * as configMutation from "../src/lib/configMutation.ts";
 import * as configSections from "../src/lib/configSections.ts";
 
 const seeds: Record<string, any> = {
-  getDeviceConfig: { panelCalibrationSupported: false, chargingFanSupported: true, chargingFanPwm: 50 },
+  getDeviceConfig: { panelCalibrationSupported: false, chargingFanSupported: true, chargingFanPwm: 50, bypassChargingSupported: false, bypassCharging: false },
   getControllerConfig: { gyro: { supported: false, enabled: false }, controllerType: "deck-uhid", controllerTypes: [], calibratedAt: null, hasCalibration: false },
   getProfilesConfig: { power: {}, powerDefaults: {}, freqLimits: {} },
   getExperimentalConfig: Object.fromEntries(configSections.experimentalConfigFields.map((field) => [field, false])),

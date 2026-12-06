@@ -28,6 +28,7 @@ from armada_control.system import (
     panel_rate,
     calibrate_panel,
     save_panel,
+    set_bypass_charging,
     set_panel,
     step_panel,
     restart_game_mode,
@@ -209,6 +210,9 @@ class Plugin:
 
     async def set_charging_fan_pwm(self, pwm):
         return await asyncio.to_thread(save_charging_pwm, pwm)
+
+    async def set_bypass_charging(self, enabled):
+        return await asyncio.to_thread(set_bypass_charging, enabled)
 
     # Polled separately from get_fans_state -- see hooks/useCurrentTemp.
     async def get_current_temp(self):
