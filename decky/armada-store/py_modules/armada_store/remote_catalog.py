@@ -13,11 +13,10 @@ from armada_apps import icons, installers
 from armada_apps.catalog import CATALOG_FILE, SCHEMA_VERSION, parse_document
 from armada_apps.paths import plugin_dir, state_root
 
-# A host Armada controls, so the storage behind it can change without an
-# image update.
-DEFAULT_SOURCE = "https://downloads.armadaos.dev/store"
+# Point the Store at Not-a-dude/armada (sm7125-mainline) so fork builds install fork packages.
+DEFAULT_SOURCE = "https://raw.githubusercontent.com/Not-a-dude/armada/sm7125-mainline/decky/armada-store"
 # A branch override reads that branch's file straight from GitHub.
-REPO_RAW = "https://raw.githubusercontent.com/armada-os/armada/{branch}/decky/armada-store"
+REPO_RAW = "https://raw.githubusercontent.com/Not-a-dude/armada/{branch}/decky/armada-store"
 
 CACHE_FILE = "remote-catalog.json"
 OVERRIDE_FILE = "catalog-source"

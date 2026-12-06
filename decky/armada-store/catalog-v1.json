@@ -265,11 +265,11 @@
       "icon": "",
       "install": {
         "type": "proton",
-        "releases": "https://api.github.com/repos/armada-os/armada-proton/releases/latest",
+        "releases": "https://api.github.com/repos/Not-a-dude/armada/releases/tags/armada-proton-latest",
         "asset": "^armada-proton\\.tar\\.gz$",
         "checksum": "^armada-proton\\.tar\\.gz\\.sha256$",
         "path": "armada-proton",
-        "version": "^v(.+)$"
+        "version": "^armada-proton-(.+)$"
       }
     },
     {

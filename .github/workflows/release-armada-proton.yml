@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - sm7125-mainline
     paths:
       - packages/armada-proton/**
       - packages/build-local.sh
@@ -16,7 +17,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 # Per event: GitHub keeps one pending run per group, so a push would cancel
 # a queued release.
@@ -30,7 +31,7 @@ env:
 jobs:
   release:
     name: Build and publish
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/sm7125-mainline'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 300
     steps:
@@ -38,7 +39,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.sha || 'main' }}
+          ref: ${{ github.event_name == 'pull_request' && github.sha || github.ref }}
           persist-credentials: false
 
       - name: Install container tools
@@ -101,7 +102,7 @@ jobs:
 
       - name: Get release token
         id: token
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: github.repository == 'armada-os/armada' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
@@ -111,7 +112,7 @@ jobs:
           permission-contents: write
 
       - name: Update prerelease
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.repository == 'armada-os/armada' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           VERSION: ${{ steps.package.outputs.version }}
@@ -130,7 +131,7 @@ jobs:
           fi
 
       - name: Publish release
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        if: github.repository == 'armada-os/armada' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           VERSION: ${{ steps.package.outputs.version }}
@@ -164,3 +165,23 @@ jobs:
             --title "Armada Proton ${VERSION} (${BASE})" \
             --notes-file notes.md \
             --repo "${RELEASE_REPO}"
+
+      - name: Publish fork release
+        if: github.repository != 'armada-os/armada' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.package.outputs.version }}
+          SHA: ${{ steps.package.outputs.sha }}
+          BASE: ${{ steps.package.outputs.base }}
+        run: |
+          set -euo pipefail
+          tag="armada-proton-latest"
+          title="Armada Proton ${VERSION} (${BASE}, ${SHA::7})"
+          { echo "Built from ${{ github.repository }}@${SHA}."; echo; cat release-notes.md; } >notes.md
+          if gh release view "${tag}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${tag}" dist/* --clobber --repo "${{ github.repository }}"
+            gh release edit "${tag}" --title "${title}" --notes-file notes.md --repo "${{ github.repository }}"
+          else
+            gh release create "${tag}" dist/* --prerelease=false \
+              --title "${title}" --notes-file notes.md --repo "${{ github.repository }}"
+          fi
