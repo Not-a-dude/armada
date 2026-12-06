@@ -1,30 +1,31 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Not-a-dude <honkhonkovic842@gmail.com>
-Date: Sun, 6 Dec 2026 22:10:00 +0700
-Subject: [PATCH] power: supply: qcom_pm8150b_charger: add charge_behaviour support
+Date: Sun, 6 Dec 2026 22:33:00 +0700
+Subject: [PATCH] power: supply: smb5: add charge_behaviour support
 
 Expose POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR with auto and inhibit-charge
-modes on the SMB5 charger power supply. Inhibit-charge clears
-CHARGING_ENABLE_CMD_BIT (0x42 bit 0) to disable battery charging in
-hardware while keeping USBIN powering VSYS, and combines with the
-existing joyeuse JEITA suspend gate.
+modes on both qcom_pm8150b_charger and qcom-joyeuse qpnp-smb5.
+Inhibit-charge disables battery charging in hardware (CHARGING_ENABLE_CMD
+bit 0 on qcom_pm8150b_charger; chg_disable_votable USER_VOTER on
+qpnp-smb5) while keeping USBIN powering VSYS.
 
 Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
 ---
- drivers/power/supply/qcom_pm8150b_charger.c | 37 +++++++++++++++++++--
- 1 file changed, 33 insertions(+), 4 deletions(-)
+ drivers/power/supply/qcom_pm8150b_charger.c  | 25 ++++++++++++++++++++
+ drivers/power/supply/qcom-joyeuse/qpnp-smb5.c | 17 ++++++++++++++
+ 2 files changed, 42 insertions(+)
 
 --- a/drivers/power/supply/qcom_pm8150b_charger.c
 +++ b/drivers/power/supply/qcom_pm8150b_charger.c
-@@ -330,6 +330,7 @@
- 	int battery_temp_decic;
- 	int battery_voltage_uv;
- 	bool jeita_suspend;
+@@ -316,6 +316,7 @@
+ 	int thermal_levels;
+ 	int thermal_level;
+ 	bool pm6150;
 +	bool charge_inhibit;
  
  	struct delayed_work status_change_work;
- 	struct delayed_work battery_policy_work;
-@@ -397,6 +398,7 @@
+ 	int cable_irq;
+@@ -335,6 +336,7 @@
  	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
  	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT,
  	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX,
@@ -32,36 +33,7 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
  	POWER_SUPPLY_PROP_CURRENT_NOW,
  	POWER_SUPPLY_PROP_VOLTAGE_NOW,
  	POWER_SUPPLY_PROP_STATUS,
-@@ -615,6 +617,16 @@
- 				  FLOAT_VOLTAGE_SETTING_MASK, val_raw);
- }
- 
-+static int smb5_update_charging_enable(struct smb5_chip *chip)
-+{
-+	bool enable = !chip->charge_inhibit && !(chip->joyeuse && chip->jeita_suspend);
-+
-+	return regmap_update_bits(chip->regmap,
-+				  chip->base + CHARGING_ENABLE_CMD,
-+				  CHARGING_ENABLE_CMD_BIT,
-+				  enable ? CHARGING_ENABLE_CMD_BIT : 0);
-+}
-+
- static int smb5_apply_thermal_limit(struct smb5_chip *chip)
- {
- 	u32 fcc = chip->fcc_max_ua;
-@@ -638,10 +650,7 @@
- 		rc = smb5_set_float_voltage(chip, chip->jeita_fv_uv);
- 		if (rc)
- 			return rc;
--		rc = regmap_update_bits(chip->regmap,
--				chip->base + CHARGING_ENABLE_CMD,
--				CHARGING_ENABLE_CMD_BIT,
--				chip->jeita_suspend ? 0 : CHARGING_ENABLE_CMD_BIT);
-+		rc = smb5_update_charging_enable(chip);
- 		if (rc)
- 			return rc;
- 	}
-@@ -904,6 +913,11 @@
+@@ -710,6 +712,11 @@
  	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX:
  		val->intval = chip->thermal_levels;
  		return 0;
@@ -71,9 +43,9 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
 +			POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
 +		return 0;
  	case POWER_SUPPLY_PROP_CURRENT_NOW:
- 		{
- 			int ret = smb5_get_iio_chan(chip, chip->usb_in_i_chan,
-@@ -981,6 +995,18 @@
+ 		return smb5_get_iio_chan(chip, chip->usb_in_i_chan,
+ 					 &val->intval);
+@@ -768,6 +775,21 @@
  		if (!rc)
  			power_supply_changed(chip->chg_psy);
  		return rc;
@@ -84,7 +56,10 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
 +		mutex_lock(&chip->lock);
 +		chip->charge_inhibit =
 +			(val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
-+		rc = smb5_update_charging_enable(chip);
++		rc = regmap_update_bits(chip->regmap,
++					chip->base + CHARGING_ENABLE_CMD,
++					CHARGING_ENABLE_CMD_BIT,
++					chip->charge_inhibit ? 0 : CHARGING_ENABLE_CMD_BIT);
 +		mutex_unlock(&chip->lock);
 +		if (!rc)
 +			power_supply_changed(chip->chg_psy);
@@ -92,7 +67,7 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
  	default:
  		dev_err(chip->dev, "No setter for property: %d\n", psp);
  		return -EINVAL;
-@@ -995,6 +1021,7 @@
+@@ -782,6 +804,7 @@
  	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
  	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
  	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
@@ -100,7 +75,7 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
  		return 1;
  	default:
  		return 0;
-@@ -1070,6 +1097,8 @@
+@@ -844,6 +867,8 @@
  static const struct power_supply_desc smb5_psy_desc = {
  	.name = "pmi8998_charger",
  	.type = POWER_SUPPLY_TYPE_USB,
@@ -109,3 +84,57 @@ Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
  	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_SDP) |
  		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
  		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
+--- a/drivers/power/supply/qcom-joyeuse/qpnp-smb5.c
++++ b/drivers/power/supply/qcom-joyeuse/qpnp-smb5.c
+@@ -1986,6 +1986,7 @@
+ 	POWER_SUPPLY_PROP_TIME_TO_FULL_NOW,
+ 	POWER_SUPPLY_PROP_FCC_STEPPER_ENABLE,
+ 	POWER_SUPPLY_PROP_CHARGING_ENABLED,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+ 	POWER_SUPPLY_PROP_SYSTEM_TEMP_LEVEL,
+ };
+ 
+@@ -2031,6 +2032,11 @@
+ 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
+ 		val->intval = !get_effective_result(chg->chg_disable_votable);
+ 		break;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		val->intval = get_client_vote(chg->chg_disable_votable, USER_VOTER) ?
++			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
++			POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
++		break;
+ 	case POWER_SUPPLY_PROP_CHARGER_TEMP_MAX:
+ 		val->intval = chg->charger_temp_max;
+ 		break;
+@@ -2212,6 +2218,14 @@
+ 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
+ 		vote(chg->chg_disable_votable, USER_VOTER, !!!val->intval, 0);
+ 		break;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		if (val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
++		    val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
++			return -EINVAL;
++		rc = vote(chg->chg_disable_votable, USER_VOTER,
++			  val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE,
++			  0);
++		break;
+ 	case POWER_SUPPLY_PROP_SET_SHIP_MODE:
+ 		/* Not in ship mode as long as the device is active */
+ 		if (!val->intval)
+@@ -2267,6 +2281,7 @@
+ 	case POWER_SUPPLY_PROP_STATUS:
+ 	case POWER_SUPPLY_PROP_INPUT_SUSPEND:
+ 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+ 	case POWER_SUPPLY_PROP_SYSTEM_TEMP_LEVEL:
+ 	case POWER_SUPPLY_PROP_CAPACITY:
+ 	case POWER_SUPPLY_PROP_PARALLEL_DISABLE:
+@@ -2286,6 +2301,8 @@
+ static const struct power_supply_desc batt_psy_desc = {
+ 	.name = JOYEUSE_CHARGER_BATT_PSY,
+ 	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
+ 	.properties = smb5_batt_props,
+ 	.num_properties = ARRAY_SIZE(smb5_batt_props),
+ 	.get_property = smb5_batt_get_prop,

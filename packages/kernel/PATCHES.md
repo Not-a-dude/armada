@@ -1459,4 +1459,4 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
 - `patches/1334-power-supply-qcom-pm8150b-charge-behaviour.patch`
   source: armada
   upstream: local
-  notes: Exposes POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR (auto and inhibit-charge) on qcom_pm8150b_charger using CHARGING_ENABLE_CMD_BIT for hardware charge bypass.
+  notes: Exposes POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR (auto and inhibit-charge) on qcom_pm8150b_charger and qcom-joyeuse qpnp-smb5 for hardware charge bypass.
