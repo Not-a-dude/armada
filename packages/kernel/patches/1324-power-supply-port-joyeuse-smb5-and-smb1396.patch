@@ -4381,7 +4381,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +#endif /* __PMIC_VOTER_H */
 --- /dev/null
 +++ b/drivers/power/supply/qcom-joyeuse/qcom-i2c-pmic.c
-@@ -0,0 +1,756 @@
+@@ -0,0 +1,753 @@
 +/* Copyright (c) 2016-2017 The Linux Foundation. All rights reserved.
 + *
 + * This program is free software; you can redistribute it and/or modify
@@ -4971,7 +4971,6 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	}
 +
 +	chip->summary_irq = client->irq;
-+	enable_irq_wake(client->irq);
 +
 +probe_children:
 +	rc = devm_of_platform_populate(chip->dev);
@@ -4982,7 +4981,6 @@ Inhibit charging at battery temperatures of 48 C and above.
 +
 +free_irq:
 +	if (chip->summary_irq) {
-+		disable_irq_wake(chip->summary_irq);
 +		devm_free_irq(chip->dev, chip->summary_irq, chip);
 +	}
 +
@@ -4999,7 +4997,6 @@ Inhibit charging at battery temperatures of 48 C and above.
 +
 +	devm_of_platform_depopulate(chip->dev);
 +	if (chip->summary_irq) {
-+		disable_irq_wake(chip->summary_irq);
 +		devm_free_irq(chip->dev, chip->summary_irq, chip);
 +	}
 +	if (chip->domain)
@@ -9158,7 +9155,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	[CHG_STATE_CHANGE_IRQ] = {
 +		.name		= "chg-state-change",
 +		.handler	= chg_state_change_irq_handler,
-+		.wake		= true,
++		.wake		= false,
 +	},
 +	[STEP_CHG_STATE_CHANGE_IRQ] = {
 +		.name		= "step-chg-state-change",
@@ -9195,7 +9192,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	[HIGH_DUTY_CYCLE_IRQ] = {
 +		.name		= "high-duty-cycle",
 +		.handler	= high_duty_cycle_irq_handler,
-+		.wake		= true,
++		.wake		= false,
 +	},
 +	[INPUT_CURRENT_LIMITING_IRQ] = {
 +		.name		= "input-current-limiting",
@@ -9212,7 +9209,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	[BAT_TEMP_IRQ] = {
 +		.name		= "bat-temp",
 +		.handler	= batt_temp_changed_irq_handler,
-+		.wake		= true,
++		.wake		= false,
 +	},
 +	[ALL_CHNL_CONV_DONE_IRQ] = {
 +		.name		= "all-chnl-conv-done",
@@ -9251,7 +9248,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	[USBIN_UV_IRQ] = {
 +		.name		= "usbin-uv",
 +		.handler	= usbin_uv_irq_handler,
-+		.wake		= true,
++		.wake		= false,
 +		.storm_data	= {true, 3000, 5},
 +	},
 +	[USBIN_OV_IRQ] = {
@@ -9261,7 +9258,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	[USBIN_PLUGIN_IRQ] = {
 +		.name		= "usbin-plugin",
 +		.handler	= usb_plugin_irq_handler,
-+		.wake           = true,
++		.wake           = false,
 +	},
 +	[USBIN_REVI_CHANGE_IRQ] = {
 +		.name		= "usbin-revi-change",
@@ -9269,12 +9266,12 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	[USBIN_SRC_CHANGE_IRQ] = {
 +		.name		= "usbin-src-change",
 +		.handler	= usb_source_change_irq_handler,
-+		.wake           = true,
++		.wake           = false,
 +	},
 +	[USBIN_ICL_CHANGE_IRQ] = {
 +		.name		= "usbin-icl-change",
 +		.handler	= icl_change_irq_handler,
-+		.wake           = true,
++		.wake           = false,
 +	},
 +	/* DC INPUT IRQs */
 +	[DCIN_VASHDN_IRQ] = {
@@ -9283,7 +9280,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	[DCIN_UV_IRQ] = {
 +		.name		= "dcin-uv",
 +		.handler	= dcin_uv_irq_handler,
-+		.wake		= true,
++		.wake		= false,
 +	},
 +	[DCIN_OV_IRQ] = {
 +		.name		= "dcin-ov",
@@ -9292,7 +9289,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	[DCIN_PLUGIN_IRQ] = {
 +		.name		= "dcin-plugin",
 +		.handler	= dc_plugin_irq_handler,
-+		.wake           = true,
++		.wake           = false,
 +	},
 +	[DCIN_REVI_IRQ] = {
 +		.name		= "dcin-revi",
@@ -9309,7 +9306,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	[TYPEC_OR_RID_DETECTION_CHANGE_IRQ] = {
 +		.name		= "typec-or-rid-detect-change",
 +		.handler	= typec_or_rid_detection_change_irq_handler,
-+		.wake           = true,
++		.wake           = false,
 +	},
 +	[TYPEC_VPD_DETECT_IRQ] = {
 +		.name		= "typec-vpd-detect",
@@ -9317,7 +9314,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	[TYPEC_CC_STATE_CHANGE_IRQ] = {
 +		.name		= "typec-cc-state-change",
 +		.handler	= typec_state_change_irq_handler,
-+		.wake           = true,
++		.wake           = false,
 +	},
 +	[TYPEC_VCONN_OC_IRQ] = {
 +		.name		= "typec-vconn-oc",
@@ -9329,7 +9326,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	[TYPEC_ATTACH_DETACH_IRQ] = {
 +		.name		= "typec-attach-detach",
 +		.handler	= typec_attach_detach_irq_handler,
-+		.wake		= true,
++		.wake		= false,
 +	},
 +	[TYPEC_LEGACY_CABLE_DETECT_IRQ] = {
 +		.name		= "typec-legacy-cable-detect",
@@ -9342,12 +9339,12 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	[WDOG_SNARL_IRQ] = {
 +		.name		= "wdog-snarl",
 +		.handler	= wdog_snarl_irq_handler,
-+		.wake		= true,
++		.wake		= false,
 +	},
 +	[WDOG_BARK_IRQ] = {
 +		.name		= "wdog-bark",
 +		.handler	= wdog_bark_irq_handler,
-+		.wake		= true,
++		.wake		= false,
 +	},
 +	[AICL_FAIL_IRQ] = {
 +		.name		= "aicl-fail",
@@ -9370,7 +9367,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	[TEMP_CHANGE_IRQ] = {
 +		.name		= "temp-change",
 +		.handler	= temp_change_irq_handler,
-+		.wake		= true,
++		.wake		= false,
 +	},
 +	[TEMP_CHANGE_SMB_IRQ] = {
 +		.name		= "temp-change-smb",
@@ -9498,7 +9495,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	if (chg->irq_info[WDOG_SNARL_IRQ].irq && (!(chg->wa_flags &
 +				SW_THERM_REGULATION_WA) &&
 +				chip->dt.wd_snarl_time_cfg == -EINVAL)) {
-+		disable_irq_wake(chg->irq_info[WDOG_SNARL_IRQ].irq);
++		if (smb5_irqs[WDOG_SNARL_IRQ].wake) disable_irq_wake(chg->irq_info[WDOG_SNARL_IRQ].irq);
 +		disable_irq_nosync(chg->irq_info[WDOG_SNARL_IRQ].irq);
 +	}
 +
@@ -9633,7 +9630,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +		return -EPROBE_DEFER;
 +
 +	/* wakeup init should be done at the beginning of smb5_probe */
-+	device_init_wakeup(chg->dev, true);
++	device_init_wakeup(chg->dev, false);
 +
 +	rc = smblib_init(chg);
 +	if (rc < 0) {
@@ -11556,44 +11553,44 @@ Inhibit charging at battery temperatures of 48 C and above.
 +	[TEMP_SHDWN_IRQ]	= {
 +		.name		= "temp-shdwn",
 +		.handler	= default_irq_handler,
-+		.wake		= true,
++		.wake		= false,
 +		.shift		= 2,
 +	},
 +	[DIV2_IREV_LATCH_IRQ]	= {
 +		.name		= "div2-irev",
 +		.handler	= default_irq_handler,
-+		.wake		= true,
++		.wake		= false,
 +		.shift		= 3,
 +	},
 +	[USB_IN_UVLO_IRQ]	= {
 +		.name		= "usbin-uv",
 +		.handler	= default_irq_handler,
-+		.wake		= true,
++		.wake		= false,
 +		.shift		= 1,
 +	},
 +	[USB_IN_OVLO_IRQ]	= {
 +		.name		= "usbin-ov",
 +		.handler	= default_irq_handler,
-+		.wake		= true,
++		.wake		= false,
 +		.shift		= 1,
 +	},
 +	/* useful IRQs from perph1 */
 +	[DIV2_ILIM_IRQ]		= {
 +		.name		= "div2-ilim",
 +		.handler	= default_irq_handler,
-+		.wake		= true,
++		.wake		= false,
 +		.shift		= 6,
 +	},
 +	[DIV2_WIN_UV_IRQ]	= {
 +		.name		= "div2-win-uv",
 +		.handler	= default_irq_handler,
-+		.wake		= true,
++		.wake		= false,
 +		.shift		= 0,
 +	},
 +	[DIV2_WIN_OV_IRQ]	= {
 +		.name		= "div2-win-ov",
 +		.handler	= default_irq_handler,
-+		.wake		= true,
++		.wake		= false,
 +		.shift		= 0,
 +	},
 +};
@@ -12112,7 +12109,7 @@ Inhibit charging at battery temperatures of 48 C and above.
 +		return rc;
 +	}
 +
-+	rc = device_init_wakeup(chip->dev, true);
++	rc = device_init_wakeup(chip->dev, false);
 +	if (rc < 0) {
 +		dev_err(chip->dev, "init wakeup failed for div2_cp_master device, rc=%d\n",
 +				rc);

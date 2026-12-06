@@ -1066,6 +1066,7 @@
 &usb_1 {
 	/* USB 2.0 only */
 	qcom,select-utmi-as-pipe-clk;
+	/delete-property/ wakeup-source;
 	status = "okay";
 };
 
