@@ -82,8 +82,7 @@ index 0fdd99e..afcad4a 100644
      }
  
 -    for (std::string metric : {"gpu_busy_percentage", "temp", "clock_mhz" }) {
-+    // Only GPU clocks accessible
-+    for (std::string metric : {"cur_freq" }) {
++    for (std::string metric : {"gpu_busy_percentage", "cur_freq" }) {
          std::string p = sys_path + "/" + metric;
  
          if (!fs::exists(p)) {
