@@ -1,0 +1,16 @@
+# SM7125 devices. Board compatibles from packages/kernel/dts, identity from
+# system_files/usr/lib/armada/devices/*.conf.
+
+[[device]]
+dt.compatible = "xiaomi,joyeuse"
+device        = "xiaomi_joyeuse"
+variant       = "Joyeuse"
+friendly_name = "Xiaomi Redmi Note 9 Pro"
+
+# armada-powerd owns the governor and serves CpuScaling1 over remotes.d.
+[cpu_scaling]
+driver = "none"
+
+[battery_charge_limit]
+suggested_minimum_limit = 20
+method = "power_supply"

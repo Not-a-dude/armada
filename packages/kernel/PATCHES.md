@@ -1460,3 +1460,8 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   source: armada
   upstream: local
   notes: Exposes POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR (auto and inhibit-charge) on qcom_pm8150b_charger and qcom-joyeuse qpnp-smb5 for hardware charge bypass.
+
+- `patches/1335-power-supply-qpnp-smb5-charge-limit-and-bypass-voter.patch`
+  source: armada
+  upstream: local
+  notes: Switches qpnp-smb5 charge_behaviour to BYPASS_VOTER and adds POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD with CHARGE_LIMIT_VOTER.

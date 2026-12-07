@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Not-a-dude <honkhonkovic842@gmail.com>
+Date: Sun, 7 Dec 2026 14:00:00 +0700
+Subject: [PATCH] power: supply: qpnp-smb5: use BYPASS_VOTER and add charge_control_end_threshold
+
+Switch charge_behaviour in qpnp-smb5 from USER_VOTER to a dedicated
+BYPASS_VOTER, and expose POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD
+backed by a separate CHARGE_LIMIT_VOTER with 2% hysteresis so SteamOS
+Battery Charge Limit works without interfering with manual bypass.
+
+Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
+---
+ drivers/power/supply/qcom-joyeuse/qpnp-smb5.c | 13 +++++++-
+ drivers/power/supply/qcom-joyeuse/smb5-lib.c  | 26 ++++++++++++++++
+ drivers/power/supply/qcom-joyeuse/smb5-lib.h  |  4 +++
+ 3 files changed, 41 insertions(+), 2 deletions(-)
+
+--- a/drivers/power/supply/qcom-joyeuse/smb5-lib.h
++++ b/drivers/power/supply/qcom-joyeuse/smb5-lib.h
+@@ -38,6 +38,8 @@
+ 
+ #define DEFAULT_VOTER			"DEFAULT_VOTER"
+ #define USER_VOTER			"USER_VOTER"
++#define BYPASS_VOTER			"BYPASS_VOTER"
++#define CHARGE_LIMIT_VOTER		"CHARGE_LIMIT_VOTER"
+ #define PD_VOTER			"PD_VOTER"
+ #define DCP_VOTER			"DCP_VOTER"
+ #define QC_VOTER			"QC_VOTER"
+@@ -653,6 +655,7 @@
+ 	int			dcp_icl_ua;
+ 	int			fake_capacity;
+ 	int			fake_batt_status;
++	int			charge_control_end_threshold;
+ 	bool			step_chg_enabled;
+ 	bool			sw_jeita_enabled;
+ 	bool			typec_legacy_use_rp_icl;
+@@ -988,6 +991,7 @@
+ 				const union power_supply_propval *val);
+ int smblib_set_prop_ship_mode(struct smb_charger *chg,
+ 				const union power_supply_propval *val);
++void smblib_update_charge_limit(struct smb_charger *chg);
+ int smblib_set_prop_rechg_soc_thresh(struct smb_charger *chg,
+ 				const union power_supply_propval *val);
+ void smblib_suspend_on_debug_battery(struct smb_charger *chg);
+--- a/drivers/power/supply/qcom-joyeuse/smb5-lib.c
++++ b/drivers/power/supply/qcom-joyeuse/smb5-lib.c
+@@ -8426,12 +8426,37 @@
+ 	vote(chg->awake_votable, OTG_DELAY_VOTER, false, 0);
+ }
+ 
++void smblib_update_charge_limit(struct smb_charger *chg)
++{
++	union power_supply_propval pval;
++	int limit = chg->charge_control_end_threshold;
++	int rc;
++
++	if (!chg->chg_disable_votable)
++		return;
++
++	if (limit <= 0 || limit >= 100) {
++		vote(chg->chg_disable_votable, CHARGE_LIMIT_VOTER, false, 0);
++		return;
++	}
++
++	rc = smblib_get_prop_batt_capacity(chg, &pval);
++	if (rc < 0)
++		return;
++
++	if (pval.intval >= limit)
++		vote(chg->chg_disable_votable, CHARGE_LIMIT_VOTER, true, 0);
++	else if (pval.intval <= max(0, limit - 2))
++		vote(chg->chg_disable_votable, CHARGE_LIMIT_VOTER, false, 0);
++}
++
+ static void bms_update_work(struct work_struct *work)
+ {
+ 	struct smb_charger *chg = container_of(work, struct smb_charger,
+ 						bms_update_work);
+ 
+ 	smblib_suspend_on_debug_battery(chg);
++	smblib_update_charge_limit(chg);
+ 
+ 	if (chg->batt_psy)
+ 		power_supply_changed(chg->batt_psy);
+@@ -9415,6 +9440,7 @@
+ 	}
+ 
+ 	chg->fake_capacity = -EINVAL;
++	chg->charge_control_end_threshold = 100;
+ 	chg->fake_input_current_limited = -EINVAL;
+ 	chg->fake_batt_status = -EINVAL;
+ 	chg->sink_src_mode = UNATTACHED_MODE;
+--- a/drivers/power/supply/qcom-joyeuse/qpnp-smb5.c
++++ b/drivers/power/supply/qcom-joyeuse/qpnp-smb5.c
+@@ -1987,6 +1987,7 @@
+ 	POWER_SUPPLY_PROP_FCC_STEPPER_ENABLE,
+ 	POWER_SUPPLY_PROP_CHARGING_ENABLED,
+ 	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+ 	POWER_SUPPLY_PROP_SYSTEM_TEMP_LEVEL,
+ };
+ 
+@@ -2033,10 +2034,13 @@
+ 		val->intval = !get_effective_result(chg->chg_disable_votable);
+ 		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+-		val->intval = get_client_vote(chg->chg_disable_votable, USER_VOTER) ?
++		val->intval = get_client_vote(chg->chg_disable_votable, BYPASS_VOTER) ?
+ 			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
+ 			POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+ 		break;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		val->intval = chg->charge_control_end_threshold;
++		break;
+ 	case POWER_SUPPLY_PROP_CHARGER_TEMP_MAX:
+ 		val->intval = chg->charger_temp_max;
+ 		break;
+@@ -2222,10 +2226,16 @@
+ 		if (val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
+ 		    val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
+ 			return -EINVAL;
+-		rc = vote(chg->chg_disable_votable, USER_VOTER,
++		rc = vote(chg->chg_disable_votable, BYPASS_VOTER,
+ 			  val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE,
+ 			  0);
+ 		break;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		if (val->intval < 0 || val->intval > 100)
++			return -EINVAL;
++		chg->charge_control_end_threshold = val->intval ? val->intval : 100;
++		smblib_update_charge_limit(chg);
++		break;
+ 	case POWER_SUPPLY_PROP_SET_SHIP_MODE:
+ 		/* Not in ship mode as long as the device is active */
+ 		if (!val->intval)
+@@ -2282,6 +2292,7 @@
+ 	case POWER_SUPPLY_PROP_INPUT_SUSPEND:
+ 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
+ 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+ 	case POWER_SUPPLY_PROP_SYSTEM_TEMP_LEVEL:
+ 	case POWER_SUPPLY_PROP_CAPACITY:
+ 	case POWER_SUPPLY_PROP_PARALLEL_DISABLE:

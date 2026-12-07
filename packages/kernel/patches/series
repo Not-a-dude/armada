@@ -415,3 +415,4 @@ v2_20260420_neil_armstrong_arm64_qcom_sm8650_misc_enhancements.patch
 1332-usb-typec-tcpm-add-xiaomi-mipps-uvdm-support.patch
 1333-power-supply-qcom-qg-use-s7-pon-ocv-and-sdam-valid.patch
 1334-power-supply-qcom-pm8150b-charge-behaviour.patch
+1335-power-supply-qpnp-smb5-charge-limit-and-bypass-voter.patch
