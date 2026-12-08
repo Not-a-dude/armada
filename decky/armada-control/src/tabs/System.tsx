@@ -77,15 +77,15 @@ export function System({ config, setConfig, deviceState }: {
         {device.panelCalibrationSupported && <PanelSection title={t("settings.display")}>
           <PanelCalibration supported={device.panelCalibrationSupported} />
         </PanelSection>}
-        {(device.chargingFanSupported || device.bypassChargingSupported) && <PanelSection title={t("settings.charging")}>
+        {(device.bypassChargingSupported || (device.chargingFanSupported && config.cpuDeviceClass !== "SM8250")) && <PanelSection title={t("settings.charging")}>
           {device.bypassChargingSupported && <ToggleRow
             label={t("settings.bypassCharging")}
             description={t("settings.bypassChargingDescription")}
             value={device.bypassCharging}
-            bottomSeparator={device.chargingFanSupported ? "standard" : "none"}
+            bottomSeparator={device.chargingFanSupported && config.cpuDeviceClass !== "SM8250" ? "standard" : "none"}
             onChange={value => saveBypassCharging(config, setConfig, value, error => toaster.toast({ title: t("settings.bypassChargingError"), body: String(error) }))}
           />}
-          {device.chargingFanSupported && <SliderEdit
+          {device.chargingFanSupported && config.cpuDeviceClass !== "SM8250" && <SliderEdit
             label={t("settings.chargingFanSpeed")}
             value={pwmToPercent(device.chargingFanPwm)}
             renderValue={value => percent.format(value / 100)}

@@ -6,6 +6,7 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
 
 - `patches/0001-Qualcomm-GPU-support.patch`
   source: https://github.com/ROCKNIX/distribution/blob/eb5f4c61271406b61ff21d668aad0d61d635d29e/projects/ROCKNIX/packages/apps/mangohud/patches/qualcomm/0001-Qualcomm-GPU-support.patch
+  notes: Read gpu_busy_percentage and cur_freq from devfreq and update the patch hunk counts.
 - `patches/0002-GPU-monitoring.patch`
   source: armada
 - `patches/0003-Battery-name.patch`
@@ -22,3 +23,6 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
   source: armada
 - `patches/0009-mangoapp-throttle-overlay-to-one-render-per-game-frame.patch`
   source: https://github.com/flightlessmango/MangoHud/commit/2c1dc5283c045e9a7e424dc913fbafcdcc7e3be1
+- `patches/0010-msm-report-gpu-memory.patch`
+  source: armada
+  notes: Adapted from https://github.com/flightlessmango/MangoHud/pull/2073 to use per-client memory for the VRAM row and preserve the Qualcomm msm alias.

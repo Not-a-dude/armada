@@ -77,7 +77,7 @@ index 0fdd99e..afcad4a 100644
  
      if (!gpu_clock_stream.is_open())
          return 0;
-@@ -649,7 +667,8 @@ void GPU_fdinfo::init_kgsl() {
+@@ -649,7 +667,7 @@ void GPU_fdinfo::init_kgsl() {
          return;
      }
  
@@ -86,7 +86,7 @@ index 0fdd99e..afcad4a 100644
          std::string p = sys_path + "/" + metric;
  
          if (!fs::exists(p)) {
-@@ -658,11 +677,7 @@ void GPU_fdinfo::init_kgsl() {
+@@ -658,11 +676,7 @@ void GPU_fdinfo::init_kgsl() {
          }
  
          SPDLOG_DEBUG("kgsl: {} found", p);
@@ -99,7 +99,7 @@ index 0fdd99e..afcad4a 100644
      }
  }
  
-@@ -702,6 +717,24 @@ int GPU_fdinfo::get_kgsl_temp() {
+@@ -702,6 +716,24 @@ int GPU_fdinfo::get_kgsl_temp() {
      return std::round(std::stoi(temp_str) / 1'000.f);
  }
  
