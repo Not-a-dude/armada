@@ -1,0 +1,78 @@
+From d8b803be789791f6d5ab7244bc41c3d1f33a3065 Mon Sep 17 00:00:00 2001
+From: Not-a-dude <honkhonkovic842@gmail.com>
+Date: Tue, 8 Dec 2026 16:15:52 +0700
+Subject: [PATCH] gpu_fdinfo: read mainline MSM load through DRM engine
+ counters
+
+Mainline MSM exposes per-client GPU time in drm-engine-gpu rather than the KGSL gpu_busy_percentage sysfs file. Select the DRM engine and memory keys for all MSM driver names and use KGSL only when fdinfo has no engine counter.
+
+Reset the sampling baseline after missing or rolled-back counters so process changes do not produce an unsigned load spike, and clear the KGSL stream before each fallback read.
+---
+ src/gpu_fdinfo.cpp | 19 ++++++++++++++++---
+ src/gpu_fdinfo.h   |  4 +---
+ 2 files changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/src/gpu_fdinfo.cpp b/src/gpu_fdinfo.cpp
+index c30f139..b20140d 100644
+--- a/src/gpu_fdinfo.cpp
++++ b/src/gpu_fdinfo.cpp
+@@ -384,13 +384,25 @@ int GPU_fdinfo::get_gpu_load()
+ {
+     if (module == "xe")
+         return get_xe_load();
+-    else if (module == "msm_drm")
+-        return get_kgsl_load();
++    if (module == "msm_dpu" || module == "msm_drm" || module == "msm") {
++        bool has_drm_time = false;
++        for (const auto& fd : fdinfo_data) {
++            auto time = fd.find(drm_engine_type);
++            if (time != fd.end() && !time->second.empty()) {
++                has_drm_time = true;
++                break;
++            }
++        }
++        if (!has_drm_time) {
++            previous_time = 0;
++            return get_kgsl_load();
++        }
++    }
+ 
+     uint64_t now = os_time_get_nano();
+     uint64_t gpu_time_now = get_gpu_time();
+ 
+-    if (previous_time == 0) {
++    if (previous_time == 0 || now <= previous_time || gpu_time_now < previous_gpu_time) {
+         previous_gpu_time = gpu_time_now;
+         previous_time = now;
+ 
+@@ -697,6 +709,7 @@ int GPU_fdinfo::get_kgsl_load() {
+ 
+     std::string usage_str;
+ 
++    s->clear();
+     s->seekg(0);
+ 
+     std::getline(*s, usage_str);
+diff --git a/src/gpu_fdinfo.h b/src/gpu_fdinfo.h
+index e711120..649f599 100644
+--- a/src/gpu_fdinfo.h
++++ b/src/gpu_fdinfo.h
+@@ -144,14 +144,12 @@ public:
+         } else if (module == "amdgpu") {
+             drm_engine_type = "drm-engine-gfx";
+             drm_memory_type = "drm-memory-vram";
+-        } else if (module == "msm_dpu") {
++        } else if (module == "msm_dpu" || module == "msm_drm" || module == "msm") {
+             drm_engine_type = "drm-engine-gpu";
+             // msm is unified memory: there is no system-wide VRAM counter,
+             // but newer kernels report the client's resident GPU memory.
+             drm_memory_type = "drm-resident-memory";
+             init_kgsl();
+-        } else if (module == "msm_drm" || module == "msm") {
+-            init_kgsl();
+         } else if (module == "panfrost") {
+             drm_engine_type = "drm-engine-fragment";
+             drm_memory_type = "drm-resident-memory";
+-- 
+2.56.1
+

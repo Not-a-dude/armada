@@ -26,3 +26,5 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
 - `patches/0010-msm-report-gpu-memory.patch`
   source: armada
   notes: Adapted from https://github.com/flightlessmango/MangoHud/pull/2073 to use per-client memory for the VRAM row and preserve the Qualcomm msm alias.
+- `patches/0011-gpu-fdinfo-read-mainline-msm-load.patch`
+  source: armada
