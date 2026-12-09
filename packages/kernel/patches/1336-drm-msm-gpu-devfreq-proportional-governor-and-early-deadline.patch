@@ -77,7 +77,38 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu.h b/drivers/gpu/drm/msm/msm_gpu.h
  
  	/** @suspended: tracks if we're suspended */
  	bool suspended;
-@@ -731,6 +753,8 @@
+@@ -527,12 +549,13 @@
+  * Each ring is associated with it's own scheduler instance.  However, our
+  * UABI is that lower numerical values are higher priority.  So mapping the
+  * single userspace priority level into ring_nr and sched_prio takes some
+- * care.  The userspace provided priority (when a submitqueue is created)
+- * is mapped to ring nr and scheduler priority as such:
++ * care.  enum drm_sched_priority also has lower numerical values as higher
++ * priority, so the userspace provided priority (when a submitqueue is
++ * created) is mapped to ring nr and scheduler priority as such:
+  *
+  *   ring_nr    = userspace_prio / NR_SCHED_PRIORITIES
+- *   sched_prio = NR_SCHED_PRIORITIES -
+- *                (userspace_prio % NR_SCHED_PRIORITIES) - 1
++ *   sched_prio = DRM_SCHED_PRIORITY_HIGH +
++ *                (userspace_prio % NR_SCHED_PRIORITIES)
+  *
+  * This allows generations without preemption (nr_rings==1) to have some
+  * amount of prioritization, and provides more priority levels for gens
+@@ -547,10 +570,8 @@
+ 
+ 	rn = div_u64_rem(prio, NR_SCHED_PRIORITIES, &sp);
+ 
+-	/* invert sched priority to map to higher-numeric-is-higher-
+-	 * priority convention
+-	 */
+-	sp = NR_SCHED_PRIORITIES - sp - 1;
++	/* submitqueues map onto HIGH..LOW; KERNEL stays with VM_BIND queues */
++	sp += DRM_SCHED_PRIORITY_HIGH;
+ 
+ 	if (rn >= gpu->nr_rings)
+ 		return -EINVAL;
+@@ -732,6 +753,8 @@
  	return ctx;
  }
  
@@ -381,7 +412,7 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
  
  	if (gpu->funcs->gpu_get_freq)
  		return gpu->funcs->gpu_get_freq(gpu);
-@@ -79,82 +179,210 @@
+@@ -79,35 +179,47 @@
  {
  	struct msm_gpu *gpu = dev_to_gpu(dev);
  	struct msm_gpu_devfreq *df = &gpu->devfreq;
@@ -424,16 +455,6 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
 +		eff_freq = (unsigned long)div64_u64(freq_cycles, busy_cycles);
 +	else
 +		eff_freq = df->idle_freq ? df->idle_freq : df->cur_hw_freq;
-+
-+	df->last_eff_freq = eff_freq;
-+
-+	spin_unlock_irqrestore(&df->stat_lock, irq_flags);
-+
-+	busy_time = div64_u64(busy_cycles * USEC_PER_SEC, sample_rate);
-+
-+	status->current_frequency = eff_freq;
-+	status->busy_time = (unsigned long)min_t(u64, busy_time, (u64)ULONG_MAX);
-+	status->total_time = (unsigned long)min_t(u64, (u64)total_time, (u64)ULONG_MAX);
  
 -	busy_cycles = gpu->funcs->gpu_busy(gpu, &sample_rate);
 -	busy_time = busy_cycles - df->busy_cycles;
@@ -445,28 +466,28 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
 -	busy_time = div64_ul(busy_time, sample_rate);
 -	if (WARN_ON(busy_time > ~0LU))
 -		busy_time = ~0LU;
-+	return 0;
-+}
++	df->last_eff_freq = eff_freq;
  
 -	status->busy_time = busy_time;
-+static int msm_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
-+{
-+	*freq = get_freq(dev_to_gpu(dev));
++	spin_unlock_irqrestore(&df->stat_lock, irq_flags);
++
++	busy_time = div64_u64(busy_cycles * USEC_PER_SEC, sample_rate);
++
++	status->current_frequency = eff_freq;
++	status->busy_time = (unsigned long)min_t(u64, busy_time, (u64)ULONG_MAX);
++	status->total_time = (unsigned long)min_t(u64, (u64)total_time, (u64)ULONG_MAX);
  
  	return 0;
  }
+@@ -119,15 +231,158 @@
+ 	return 0;
+ }
  
--static ssize_t gpu_busy_percentage_show(struct device *dev,
--					struct device_attribute *attr,
--					char *buf)
 +static int msm_devfreq_gov_get_target_freq(struct devfreq *devfreq,
 +					   unsigned long *freq)
- {
--	struct devfreq *devfreq = to_devfreq(dev);
- 	struct msm_gpu *gpu = dev_to_gpu(devfreq->dev.parent);
- 	struct msm_gpu_devfreq *df = &gpu->devfreq;
--	unsigned long busy_time, total_time;
--	unsigned int pct = 0;
++{
++	struct msm_gpu *gpu = dev_to_gpu(devfreq->dev.parent);
++	struct msm_gpu_devfreq *df = &gpu->devfreq;
 +	struct devfreq_dev_status *stat;
 +	struct dev_pm_opp *opp;
 +	unsigned long min_freq, max_freq;
@@ -479,11 +500,7 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
 +	err = devfreq_update_stats(devfreq);
 +	if (err)
 +		return err;
- 
--	mutex_lock(&df->lock);
--	if (df->suspended) {
--		mutex_unlock(&df->lock);
--		return sysfs_emit(buf, "0 %%\n");
++
 +	stat = &devfreq->last_status;
 +	devfreq_get_freq_range(devfreq, &min_freq, &max_freq);
 +
@@ -520,18 +537,11 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
 +			MSM_DEVFREQ_ALPHA_DOWN_PM * util_pm +
 +			(1000 - MSM_DEVFREQ_ALPHA_DOWN_PM) * df->ema_util_pm,
 +			1000);
- 	}
--	busy_time = devfreq->last_status.busy_time;
--	total_time = devfreq->last_status.total_time;
--	mutex_unlock(&df->lock);
- 
--	if (total_time > 0)
--		pct = min_t(unsigned long, 100,
--			    div64_u64((u64)busy_time * 100, total_time));
++	}
++
 +	target_freq = (unsigned long)div64_u64((u64)eff_freq * df->ema_util_pm,
 +					       MSM_DEVFREQ_TARGET_UTIL_PM);
- 
--	return sysfs_emit(buf, "%u %%\n", pct);
++
 +	if (target_freq > eff_freq) {
 +		unsigned long cap_freq;
 +
@@ -562,14 +572,11 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
 +	*freq = target_freq;
 +
 +	return 0;
- }
--static DEVICE_ATTR_RO(gpu_busy_percentage);
- 
--static int msm_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
++}
++
 +static int msm_devfreq_gov_event_handler(struct devfreq *devfreq,
 +					 unsigned int event, void *data)
- {
--	*freq = get_freq(dev_to_gpu(dev));
++{
 +	switch (event) {
 +	case DEVFREQ_GOV_START:
 +		devfreq_monitor_start(devfreq);
@@ -589,10 +596,10 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
 +	default:
 +		break;
 +	}
- 
- 	return 0;
- }
- 
++
++	return 0;
++}
++
 +static struct devfreq_governor msm_devfreq_governor = {
 +	.name = MSM_DEVFREQ_GOV_NAME,
 +	.attrs = DEVFREQ_GOV_ATTR_POLLING_INTERVAL | DEVFREQ_GOV_ATTR_TIMER,
@@ -633,7 +640,7 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
  static void msm_devfreq_idle_work(struct kthread_work *work);
  
  static bool has_devfreq(struct msm_gpu *gpu)
-@@ -174,16 +402,18 @@
+@@ -147,16 +402,18 @@
  		return;
  
  	/*
@@ -656,7 +663,7 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
  
  	ret = dev_pm_qos_add_request(&gpu->pdev->dev, &df->boost_freq,
  				     DEV_PM_QOS_MIN_FREQUENCY, 0);
-@@ -192,6 +422,9 @@
+@@ -165,6 +422,9 @@
  		return;
  	}
  
@@ -666,7 +673,7 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
  	msm_devfreq_profile.initial_freq = gpu->fast_rate;
  
  	/*
-@@ -204,7 +437,9 @@
+@@ -177,7 +437,9 @@
  	msm_devfreq_profile.max_state = 0;
  
  	df->devfreq = devm_devfreq_add_device(&gpu->pdev->dev,
@@ -677,18 +684,7 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
  			&priv->gpu_devfreq_config);
  
  	if (IS_ERR(df->devfreq)) {
-@@ -216,10 +451,6 @@
- 
- 	devfreq_suspend_device(df->devfreq);
- 
--	if (device_create_file(&df->devfreq->dev, &dev_attr_gpu_busy_percentage))
--		DRM_DEV_WARN(&gpu->pdev->dev,
--			     "Couldn't create gpu_busy_percentage sysfs\n");
--
- 	gpu->cooling = of_devfreq_cooling_register(gpu->pdev->dev.of_node, df->devfreq);
- 	if (IS_ERR(gpu->cooling)) {
- 		DRM_DEV_ERROR(&gpu->pdev->dev,
-@@ -227,8 +458,6 @@
+@@ -196,8 +458,6 @@
  		gpu->cooling = NULL;
  	}
  
@@ -697,7 +693,7 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
  	msm_hrtimer_work_init(&df->idle_work, gpu->worker, msm_devfreq_idle_work,
  			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
  }
-@@ -239,12 +468,6 @@
+@@ -208,12 +468,6 @@
  	kthread_cancel_work_sync(&df->idle_work.work);
  }
  
@@ -710,7 +706,7 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
  void msm_devfreq_cleanup(struct msm_gpu *gpu)
  {
  	struct msm_gpu_devfreq *df = &gpu->devfreq;
-@@ -252,6 +475,8 @@
+@@ -221,6 +475,8 @@
  	if (!has_devfreq(gpu))
  		return;
  
@@ -719,7 +715,7 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
  	devfreq_cooling_unregister(gpu->cooling);
  	dev_pm_qos_remove_request(&df->boost_freq);
  }
-@@ -259,16 +484,23 @@
+@@ -228,16 +484,23 @@
  void msm_devfreq_resume(struct msm_gpu *gpu)
  {
  	struct msm_gpu_devfreq *df = &gpu->devfreq;
@@ -747,7 +743,7 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
  
  	devfreq_resume_device(df->devfreq);
  }
-@@ -276,57 +508,70 @@
+@@ -245,57 +508,70 @@
  void msm_devfreq_suspend(struct msm_gpu *gpu)
  {
  	struct msm_gpu_devfreq *df = &gpu->devfreq;
@@ -812,10 +808,10 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
 +	 * PM QoS operates in kHz while devfreq and OPP operate in Hz.
  	 */
 -	do_div(freq, HZ_PER_KHZ);
--
--	dev_pm_qos_update_request(&df->boost_freq, freq);
 +	khz = div_u64(freq, HZ_PER_KHZ);
  
+-	dev_pm_qos_update_request(&df->boost_freq, freq);
+-
 -	msm_hrtimer_queue_work(&df->boost_work,
 -			       ms_to_ktime(msm_devfreq_profile.polling_ms),
 -			       HRTIMER_MODE_REL);
@@ -837,7 +833,7 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
  
  	if (!has_devfreq(gpu))
  		return;
-@@ -342,40 +587,68 @@
+@@ -311,40 +587,68 @@
  	 */
  	mutex_lock(&df->devfreq->lock);
  
@@ -928,7 +924,7 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
  
  	/*
  	 * Hold devfreq lock to synchronize with get_dev_status()/
-@@ -383,13 +656,27 @@
+@@ -352,13 +656,27 @@
  	 */
  	mutex_lock(&df->devfreq->lock);
  
@@ -964,7 +960,7 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
 diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
 --- a/drivers/gpu/drm/msm/msm_drv.c
 +++ b/drivers/gpu/drm/msm/msm_drv.c
-@@ -1135,12 +1135,14 @@ static int __init msm_drm_register(void)
+@@ -1135,6 +1135,7 @@
  	adreno_register();
  	msm_mdp4_register();
  	msm_mdss_register();
@@ -972,10 +968,11 @@ diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
  
  	return 0;
  }
- 
+@@ -1142,6 +1143,7 @@
  static void __exit msm_drm_unregister(void)
  {
  	DBG("fini");
 +	msm_devfreq_governor_exit();
  	msm_mdss_unregister();
  	msm_mdp4_unregister();
+ 	msm_dp_unregister();
