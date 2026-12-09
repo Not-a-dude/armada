@@ -1,0 +1,981 @@
+From: Not-a-dude <honkhonkovic842@gmail.com>
+Subject: [PATCH] drm/msm: add proportional GPU devfreq governor and early vblank deadline
+
+Replace simple_ondemand for MSM GPUs with a dedicated msm_ondemand
+devfreq governor that uses frequency-invariant cycle accounting,
+asymmetric EMA utilization smoothing (75% target), +2 OPP step-up
+capping, idle frequency decay, and an early-warning vblank fence
+deadline with miss detection.
+
+diff --git a/drivers/gpu/drm/msm/msm_gpu.h b/drivers/gpu/drm/msm/msm_gpu.h
+--- a/drivers/gpu/drm/msm/msm_gpu.h
++++ b/drivers/gpu/drm/msm/msm_gpu.h
+@@ -126,8 +126,16 @@
+ struct msm_gpu_devfreq {
+ 	/** @devfreq: devfreq instance */
+ 	struct devfreq *devfreq;
+-	/** @lock: lock for "suspended", "busy_cycles", and "time" */
++	/** @lock: mutex serializing hardware frequency changes */
+ 	struct mutex lock;
++	/** @stat_lock: spinlock protecting cycle integrator and frequency state */
++	spinlock_t stat_lock;
++	/**
++	 * @cur_hw_freq:
++	 * Current frequency programmed on the GPU hardware in Hz (0 when
++	 * suspended, min_freq when clamped to idle).
++	 */
++	unsigned long cur_hw_freq;
+ 	/**
+ 	 * @idle_freq:
+ 	 * Shadow frequency used while the GPU is idle.  From the PoV of
+@@ -144,25 +152,39 @@
+ 	 */
+ 	struct dev_pm_qos_request boost_freq;
+ 	/**
+-	 * @busy_cycles: Last busy counter value, for calculating elapsed busy
+-	 * cycles since last sampling period.
++	 * @last_gmu_cycles: Last busy counter value for delta calculation.
+ 	 */
+-	u64 busy_cycles;
++	u64 last_gmu_cycles;
++	/** @acc_busy_cycles: Accumulated busy cycles in current polling window. */
++	u64 acc_busy_cycles;
++	/** @acc_freq_cycles: Accumulated (cur_hw_freq * delta_cycles) integral. */
++	u64 acc_freq_cycles;
++	/** @sample_rate: Busy counter clock rate in Hz. */
++	unsigned long sample_rate;
++	/** @last_eff_freq: Effective frequency computed for the last window. */
++	unsigned long last_eff_freq;
+ 	/** @time: Time of last sampling period.  */
+ 	ktime_t time;
+-	/** @idle_time: Time of last transition to idle.  */
+-	ktime_t idle_time;
++	/** @idle_start_ktime: Time of last transition to idle.  */
++	ktime_t idle_start_ktime;
++	/** @long_idle_reset: True if GPU woke up from a long idle (>150ms). */
++	bool long_idle_reset;
++	/** @ema_util_pm: Exponentially smoothed utilization in permille (0..1000). */
++	u64 ema_util_pm;
++	/** @ema_initialized: True once ema_util_pm has been seeded. */
++	bool ema_initialized;
++	/** @vblank_missed: Set when a fence misses its raw vblank deadline. */
++	atomic_t vblank_missed;
+ 	/**
+ 	 * @idle_work:
+ 	 * Used to delay clamping to idle freq on active->idle transition.
+ 	 */
+ 	struct msm_hrtimer_work idle_work;
+ 	/**
+-	 * @boost_work:
+-	 * Used to reset the boost_constraint after the boost period has
+-	 * elapsed
++	 * @boost_expire_work:
++	 * Used to reset the boost_freq QoS constraint after boost expires.
+ 	 */
+-	struct msm_hrtimer_work boost_work;
++	struct delayed_work boost_expire_work;
+ 
+ 	/** @suspended: tracks if we're suspended */
+ 	bool suspended;
+@@ -731,6 +753,8 @@
+ 	return ctx;
+ }
+ 
++void msm_devfreq_governor_init(void);
++void msm_devfreq_governor_exit(void);
+ void msm_devfreq_init(struct msm_gpu *gpu);
+ void msm_devfreq_cleanup(struct msm_gpu *gpu);
+ void msm_devfreq_resume(struct msm_gpu *gpu);
+diff --git a/drivers/gpu/drm/msm/msm_fence.h b/drivers/gpu/drm/msm/msm_fence.h
+--- a/drivers/gpu/drm/msm/msm_fence.h
++++ b/drivers/gpu/drm/msm/msm_fence.h
+@@ -59,6 +59,8 @@
+ 
+ 	/** @next_deadline: Time of next deadline */
+ 	ktime_t next_deadline;
++	/** @raw_deadline: Unshifted vblank deadline for miss detection */
++	ktime_t raw_deadline;
+ 	/**
+ 	 * @next_deadline_fence:
+ 	 * Fence value for next pending deadline.  The deadline timer is
+diff --git a/drivers/gpu/drm/msm/msm_fence.c b/drivers/gpu/drm/msm/msm_fence.c
+--- a/drivers/gpu/drm/msm/msm_fence.c
++++ b/drivers/gpu/drm/msm/msm_fence.c
+@@ -5,11 +5,44 @@
+  */
+ 
+ #include <linux/dma-fence.h>
++#include <linux/math64.h>
++#include <linux/moduleparam.h>
++#include <drm/drm_vblank.h>
+ 
+ #include "msm_drv.h"
+ #include "msm_fence.h"
+ #include "msm_gpu.h"
+ 
++static unsigned int fence_lead_time_us = 3500;
++module_param(fence_lead_time_us, uint, 0644);
++MODULE_PARM_DESC(fence_lead_time_us,
++		 "Fallback early-warning lead time before fence deadline in microseconds");
++
++static unsigned int msm_fence_lead_time_us(struct drm_device *dev)
++{
++	unsigned int lead_us = READ_ONCE(fence_lead_time_us);
++
++	if (drm_dev_has_vblank(dev)) {
++		unsigned int i;
++
++		for (i = 0; i < dev->num_crtcs; i++) {
++			struct drm_vblank_crtc *vblank = &dev->vblank[i];
++			int framedur_ns;
++
++			if (!READ_ONCE(vblank->enabled))
++				continue;
++
++			framedur_ns = READ_ONCE(vblank->framedur_ns);
++			if (framedur_ns > 0) {
++				lead_us = div_u64((u64)framedur_ns, 1000) * 22 / 100;
++				break;
++			}
++		}
++	}
++
++	return lead_us;
++}
++
+ static struct msm_gpu *fctx2gpu(struct msm_fence_context *fctx)
+ {
+ 	struct msm_drm_private *priv = fctx->dev->dev_private;
+@@ -76,6 +109,8 @@
+ 
+ void msm_fence_context_free(struct msm_fence_context *fctx)
+ {
++	hrtimer_cancel(&fctx->deadline_timer);
++	kthread_cancel_work_sync(&fctx->deadline_work);
+ 	kfree(fctx);
+ }
+ 
+@@ -97,8 +132,18 @@
+ 	spin_lock_irqsave(&fctx->spinlock, flags);
+ 	if (fence_after(fence, fctx->completed_fence))
+ 		fctx->completed_fence = fence;
+-	if (msm_fence_completed(fctx, fctx->next_deadline_fence))
++	if (msm_fence_completed(fctx, fctx->next_deadline_fence)) {
+ 		hrtimer_cancel(&fctx->deadline_timer);
++		if (fctx->raw_deadline) {
++			if (ktime_after(ktime_get(), fctx->raw_deadline)) {
++				struct msm_gpu *gpu = fctx2gpu(fctx);
++
++				if (gpu && gpu->devfreq.devfreq)
++					atomic_set(&gpu->devfreq.vblank_missed, 1);
++			}
++			fctx->raw_deadline = 0;
++		}
++	}
+ 	spin_unlock_irqrestore(&fctx->spinlock, flags);
+ }
+ 
+@@ -141,22 +186,21 @@
+ 
+ 	if (ktime_after(now, fctx->next_deadline) ||
+ 			ktime_before(deadline, fctx->next_deadline)) {
++		ktime_t early_deadline;
++
++		fctx->raw_deadline = deadline;
+ 		fctx->next_deadline = deadline;
+ 		fctx->next_deadline_fence =
+ 			max(fctx->next_deadline_fence, (uint32_t)fence->seqno);
+ 
+-		/*
+-		 * Set timer to trigger boost 3ms before deadline, or
+-		 * if we are already less than 3ms before the deadline
+-		 * schedule boost work immediately.
+-		 */
+-		deadline = ktime_sub(deadline, ms_to_ktime(3));
++		early_deadline = ktime_sub_us(deadline,
++					      msm_fence_lead_time_us(fctx->dev));
+ 
+-		if (ktime_after(now, deadline)) {
++		if (ktime_compare(early_deadline, now) <= 0) {
+ 			kthread_queue_work(fctx2gpu(fctx)->worker,
+ 					&fctx->deadline_work);
+ 		} else {
+-			hrtimer_start(&fctx->deadline_timer, deadline,
++			hrtimer_start(&fctx->deadline_timer, early_deadline,
+ 					HRTIMER_MODE_ABS);
+ 		}
+ 	}
+diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+--- a/drivers/gpu/drm/msm/msm_gpu_devfreq.c
++++ b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+@@ -8,9 +8,95 @@
+ #include "msm_gpu_trace.h"
+ 
+ #include <linux/devfreq.h>
++#include <linux/devfreq-governor.h>
+ #include <linux/devfreq_cooling.h>
+ #include <linux/math64.h>
+ #include <linux/units.h>
++#include <linux/workqueue.h>
++
++#define MSM_DEVFREQ_GOV_NAME		"msm_ondemand"
++#define MSM_DEVFREQ_POLLING_MS		16
++#define MSM_DEVFREQ_BOOST_MS		30
++#define MSM_DEVFREQ_IDLE_DECAY_DELAY_MS	150
++#define MSM_DEVFREQ_IDLE_DECAY_STEP_MS	100
++#define MSM_DEVFREQ_TARGET_UTIL_PM	750
++#define MSM_DEVFREQ_ALPHA_UP_PM		650
++#define MSM_DEVFREQ_ALPHA_DOWN_PM	300
++
++static void msm_devfreq_account_cycles_locked(struct msm_gpu *gpu)
++{
++	struct msm_gpu_devfreq *df = &gpu->devfreq;
++	unsigned long sample_rate = 0;
++	u64 now_cycles, delta_cycles;
++
++	lockdep_assert_held(&df->stat_lock);
++
++	if (df->suspended)
++		return;
++
++	now_cycles = gpu->funcs->gpu_busy(gpu, &sample_rate);
++	delta_cycles = now_cycles - df->last_gmu_cycles;
++	df->last_gmu_cycles = now_cycles;
++	if (sample_rate)
++		df->sample_rate = sample_rate;
++
++	df->acc_busy_cycles += delta_cycles;
++	df->acc_freq_cycles += (u64)df->cur_hw_freq * delta_cycles;
++}
++
++static void msm_devfreq_hw_set_freq(struct msm_gpu *gpu, struct dev_pm_opp *opp,
++				    unsigned long freq, bool suspended)
++{
++	struct msm_gpu_devfreq *df = &gpu->devfreq;
++
++	if (gpu->funcs->gpu_set_freq) {
++		mutex_lock(&df->lock);
++		gpu->funcs->gpu_set_freq(gpu, opp, suspended);
++		mutex_unlock(&df->lock);
++	} else {
++		dev_pm_opp_set_rate(&gpu->pdev->dev, freq);
++	}
++}
++
++static unsigned long msm_devfreq_step_opp_up(struct device *dev,
++					     unsigned long freq,
++					     unsigned int steps)
++{
++	unsigned int i;
++
++	for (i = 0; i < steps; i++) {
++		unsigned long probe = freq + 1;
++		struct dev_pm_opp *opp;
++
++		opp = dev_pm_opp_find_freq_ceil(dev, &probe);
++		if (IS_ERR(opp))
++			break;
++		freq = probe;
++		dev_pm_opp_put(opp);
++	}
++
++	return freq;
++}
++
++static unsigned long msm_devfreq_step_opp_down(struct device *dev,
++					       unsigned long freq,
++					       unsigned int steps)
++{
++	unsigned int i;
++
++	for (i = 0; i < steps && freq > 1; i++) {
++		unsigned long probe = freq - 1;
++		struct dev_pm_opp *opp;
++
++		opp = dev_pm_opp_find_freq_floor(dev, &probe);
++		if (IS_ERR(opp))
++			break;
++		freq = probe;
++		dev_pm_opp_put(opp);
++	}
++
++	return freq;
++}
+ 
+ /*
+  * Power Management:
+@@ -22,6 +108,9 @@
+ 	struct msm_gpu *gpu = dev_to_gpu(dev);
+ 	struct msm_gpu_devfreq *df = &gpu->devfreq;
+ 	struct dev_pm_opp *opp;
++	unsigned long irq_flags;
++	unsigned long target_freq;
++	bool suspended;
+ 
+ 	/*
+ 	 * Note that devfreq_recommended_opp() can modify the freq
+@@ -31,26 +120,36 @@
+ 	if (IS_ERR(opp))
+ 		return PTR_ERR(opp);
+ 
++	target_freq = *freq;
+ 	trace_msm_gpu_freq_change(dev_pm_opp_get_freq(opp));
+ 
++	spin_lock_irqsave(&df->stat_lock, irq_flags);
++
+ 	/*
+ 	 * If the GPU is idle, devfreq is not aware, so just stash
+ 	 * the new target freq (to use when we return to active)
+ 	 */
+ 	if (df->idle_freq) {
+-		df->idle_freq = *freq;
++		df->idle_freq = target_freq;
++		spin_unlock_irqrestore(&df->stat_lock, irq_flags);
+ 		dev_pm_opp_put(opp);
+ 		return 0;
+ 	}
+ 
+-	if (gpu->funcs->gpu_set_freq) {
+-		mutex_lock(&df->lock);
+-		gpu->funcs->gpu_set_freq(gpu, opp, df->suspended);
+-		mutex_unlock(&df->lock);
+-	} else {
+-		dev_pm_opp_set_rate(dev, *freq);
++	if (target_freq == df->cur_hw_freq) {
++		spin_unlock_irqrestore(&df->stat_lock, irq_flags);
++		dev_pm_opp_put(opp);
++		return 0;
+ 	}
+ 
++	msm_devfreq_account_cycles_locked(gpu);
++	df->cur_hw_freq = target_freq;
++	suspended = df->suspended;
++
++	spin_unlock_irqrestore(&df->stat_lock, irq_flags);
++
++	msm_devfreq_hw_set_freq(gpu, opp, target_freq, suspended);
++
+ 	dev_pm_opp_put(opp);
+ 
+ 	return 0;
+@@ -59,14 +158,15 @@
+ static unsigned long get_freq(struct msm_gpu *gpu)
+ {
+ 	struct msm_gpu_devfreq *df = &gpu->devfreq;
++	unsigned long irq_flags;
++	unsigned long freq;
+ 
+-	/*
+-	 * If the GPU is idle, use the shadow/saved freq to avoid
+-	 * confusing devfreq (which is unaware that we are switching
+-	 * to lowest freq until the device is active again)
+-	 */
+-	if (df->idle_freq)
+-		return df->idle_freq;
++	spin_lock_irqsave(&df->stat_lock, irq_flags);
++	freq = df->idle_freq ? df->idle_freq : df->cur_hw_freq;
++	spin_unlock_irqrestore(&df->stat_lock, irq_flags);
++
++	if (freq)
++		return freq;
+ 
+ 	if (gpu->funcs->gpu_get_freq)
+ 		return gpu->funcs->gpu_get_freq(gpu);
+@@ -79,82 +179,210 @@
+ {
+ 	struct msm_gpu *gpu = dev_to_gpu(dev);
+ 	struct msm_gpu_devfreq *df = &gpu->devfreq;
+-	u64 busy_cycles, busy_time;
+-	unsigned long sample_rate;
++	u64 busy_cycles, freq_cycles, busy_time;
++	unsigned long sample_rate, eff_freq;
++	unsigned long irq_flags;
++	s64 total_time;
+ 	ktime_t time;
+ 
+-	mutex_lock(&df->lock);
++	spin_lock_irqsave(&df->stat_lock, irq_flags);
++
++	msm_devfreq_account_cycles_locked(gpu);
+ 
+-	status->current_frequency = get_freq(gpu);
+ 	time = ktime_get();
+-	status->total_time = ktime_us_delta(time, df->time);
++	total_time = ktime_us_delta(time, df->time);
++	if (total_time < 0)
++		total_time = 0;
+ 	df->time = time;
+ 
+ 	if (df->suspended) {
+-		mutex_unlock(&df->lock);
+-		status->busy_time = 0;
+-		return 0;
++		busy_cycles = 0;
++		freq_cycles = 0;
++	} else {
++		busy_cycles = df->acc_busy_cycles;
++		freq_cycles = df->acc_freq_cycles;
+ 	}
++	df->acc_busy_cycles = 0;
++	df->acc_freq_cycles = 0;
++
++	sample_rate = df->sample_rate ? df->sample_rate : 19200000UL;
++	if (busy_cycles > 0)
++		eff_freq = (unsigned long)div64_u64(freq_cycles, busy_cycles);
++	else
++		eff_freq = df->idle_freq ? df->idle_freq : df->cur_hw_freq;
++
++	df->last_eff_freq = eff_freq;
++
++	spin_unlock_irqrestore(&df->stat_lock, irq_flags);
++
++	busy_time = div64_u64(busy_cycles * USEC_PER_SEC, sample_rate);
++
++	status->current_frequency = eff_freq;
++	status->busy_time = (unsigned long)min_t(u64, busy_time, (u64)ULONG_MAX);
++	status->total_time = (unsigned long)min_t(u64, (u64)total_time, (u64)ULONG_MAX);
+ 
+-	busy_cycles = gpu->funcs->gpu_busy(gpu, &sample_rate);
+-	busy_time = busy_cycles - df->busy_cycles;
+-	df->busy_cycles = busy_cycles;
+-
+-	mutex_unlock(&df->lock);
+-
+-	busy_time *= USEC_PER_SEC;
+-	busy_time = div64_ul(busy_time, sample_rate);
+-	if (WARN_ON(busy_time > ~0LU))
+-		busy_time = ~0LU;
++	return 0;
++}
+ 
+-	status->busy_time = busy_time;
++static int msm_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
++{
++	*freq = get_freq(dev_to_gpu(dev));
+ 
+ 	return 0;
+ }
+ 
+-static ssize_t gpu_busy_percentage_show(struct device *dev,
+-					struct device_attribute *attr,
+-					char *buf)
++static int msm_devfreq_gov_get_target_freq(struct devfreq *devfreq,
++					   unsigned long *freq)
+ {
+-	struct devfreq *devfreq = to_devfreq(dev);
+ 	struct msm_gpu *gpu = dev_to_gpu(devfreq->dev.parent);
+ 	struct msm_gpu_devfreq *df = &gpu->devfreq;
+-	unsigned long busy_time, total_time;
+-	unsigned int pct = 0;
++	struct devfreq_dev_status *stat;
++	struct dev_pm_opp *opp;
++	unsigned long min_freq, max_freq;
++	unsigned long eff_freq, cur_active_freq, target_freq, snapped;
++	unsigned long irq_flags;
++	bool long_idle;
++	u64 util_pm;
++	int err;
++
++	err = devfreq_update_stats(devfreq);
++	if (err)
++		return err;
+ 
+-	mutex_lock(&df->lock);
+-	if (df->suspended) {
+-		mutex_unlock(&df->lock);
+-		return sysfs_emit(buf, "0 %%\n");
++	stat = &devfreq->last_status;
++	devfreq_get_freq_range(devfreq, &min_freq, &max_freq);
++
++	if (stat->total_time == 0) {
++		*freq = max_freq;
++		return 0;
++	}
++
++	eff_freq = stat->current_frequency;
++	if (eff_freq == 0) {
++		*freq = max_freq;
++		return 0;
++	}
++
++	spin_lock_irqsave(&df->stat_lock, irq_flags);
++	cur_active_freq = df->idle_freq ? df->idle_freq : df->cur_hw_freq;
++	long_idle = df->long_idle_reset;
++	df->long_idle_reset = false;
++	spin_unlock_irqrestore(&df->stat_lock, irq_flags);
++
++	util_pm = div64_u64((u64)stat->busy_time * 1000ULL, stat->total_time);
++	util_pm = clamp_t(u64, util_pm, 0ULL, 1000ULL);
++
++	if (!df->ema_initialized || long_idle) {
++		df->ema_util_pm = util_pm;
++		df->ema_initialized = true;
++	} else if (util_pm >= df->ema_util_pm) {
++		df->ema_util_pm = div_u64(
++			MSM_DEVFREQ_ALPHA_UP_PM * util_pm +
++			(1000 - MSM_DEVFREQ_ALPHA_UP_PM) * df->ema_util_pm,
++			1000);
++	} else {
++		df->ema_util_pm = div_u64(
++			MSM_DEVFREQ_ALPHA_DOWN_PM * util_pm +
++			(1000 - MSM_DEVFREQ_ALPHA_DOWN_PM) * df->ema_util_pm,
++			1000);
+ 	}
+-	busy_time = devfreq->last_status.busy_time;
+-	total_time = devfreq->last_status.total_time;
+-	mutex_unlock(&df->lock);
+ 
+-	if (total_time > 0)
+-		pct = min_t(unsigned long, 100,
+-			    div64_u64((u64)busy_time * 100, total_time));
++	target_freq = (unsigned long)div64_u64((u64)eff_freq * df->ema_util_pm,
++					       MSM_DEVFREQ_TARGET_UTIL_PM);
+ 
+-	return sysfs_emit(buf, "%u %%\n", pct);
++	if (target_freq > eff_freq) {
++		unsigned long cap_freq;
++
++		cap_freq = msm_devfreq_step_opp_up(devfreq->dev.parent,
++						   eff_freq, 2);
++		if (target_freq > cap_freq)
++			target_freq = cap_freq;
++	}
++
++	if (atomic_xchg(&df->vblank_missed, 0) &&
++	    cur_active_freq && target_freq < cur_active_freq)
++		target_freq = cur_active_freq;
++
++	target_freq = clamp(target_freq, min_freq, max_freq);
++
++	snapped = target_freq;
++	opp = devfreq_recommended_opp(devfreq->dev.parent, &snapped,
++				      target_freq >= max_freq ?
++				      DEVFREQ_FLAG_LEAST_UPPER_BOUND : 0);
++	if (!IS_ERR(opp)) {
++		dev_pm_opp_put(opp);
++		if (cur_active_freq && snapped == cur_active_freq) {
++			*freq = cur_active_freq;
++			return 0;
++		}
++	}
++
++	*freq = target_freq;
++
++	return 0;
+ }
+-static DEVICE_ATTR_RO(gpu_busy_percentage);
+ 
+-static int msm_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
++static int msm_devfreq_gov_event_handler(struct devfreq *devfreq,
++					 unsigned int event, void *data)
+ {
+-	*freq = get_freq(dev_to_gpu(dev));
++	switch (event) {
++	case DEVFREQ_GOV_START:
++		devfreq_monitor_start(devfreq);
++		break;
++	case DEVFREQ_GOV_STOP:
++		devfreq_monitor_stop(devfreq);
++		break;
++	case DEVFREQ_GOV_UPDATE_INTERVAL:
++		devfreq_update_interval(devfreq, (unsigned int *)data);
++		break;
++	case DEVFREQ_GOV_SUSPEND:
++		devfreq_monitor_suspend(devfreq);
++		break;
++	case DEVFREQ_GOV_RESUME:
++		devfreq_monitor_resume(devfreq);
++		break;
++	default:
++		break;
++	}
+ 
+ 	return 0;
+ }
+ 
++static struct devfreq_governor msm_devfreq_governor = {
++	.name = MSM_DEVFREQ_GOV_NAME,
++	.attrs = DEVFREQ_GOV_ATTR_POLLING_INTERVAL | DEVFREQ_GOV_ATTR_TIMER,
++	.get_target_freq = msm_devfreq_gov_get_target_freq,
++	.event_handler = msm_devfreq_gov_event_handler,
++};
++
++static bool msm_devfreq_gov_registered;
++
++void msm_devfreq_governor_init(void)
++{
++	int ret;
++
++	ret = devfreq_add_governor(&msm_devfreq_governor);
++	if (!ret)
++		msm_devfreq_gov_registered = true;
++}
++
++void msm_devfreq_governor_exit(void)
++{
++	if (msm_devfreq_gov_registered) {
++		devfreq_remove_governor(&msm_devfreq_governor);
++		msm_devfreq_gov_registered = false;
++	}
++}
++
+ static struct devfreq_dev_profile msm_devfreq_profile = {
+ 	.timer = DEVFREQ_TIMER_DELAYED,
+-	.polling_ms = 50,
++	.polling_ms = MSM_DEVFREQ_POLLING_MS,
+ 	.target = msm_devfreq_target,
+ 	.get_dev_status = msm_devfreq_get_dev_status,
+ 	.get_cur_freq = msm_devfreq_get_cur_freq,
+ };
+ 
+-static void msm_devfreq_boost_work(struct kthread_work *work);
++static void msm_devfreq_boost_expire_work(struct work_struct *work);
+ static void msm_devfreq_idle_work(struct kthread_work *work);
+ 
+ static bool has_devfreq(struct msm_gpu *gpu)
+@@ -174,16 +402,18 @@
+ 		return;
+ 
+ 	/*
+-	 * Setup default values for simple_ondemand governor tuning.  We
+-	 * want to throttle up at 50% load for the double-buffer case,
+-	 * where due to stalling waiting for vblank we could get stuck
+-	 * at (for ex) 30fps at 50% utilization.
++	 * Keep simple_ondemand defaults populated in case user switches
++	 * governor via sysfs.
+ 	 */
+ 	priv->gpu_devfreq_config.upthreshold = 50;
+ 	priv->gpu_devfreq_config.downdifferential = 10;
+ 
+ 	mutex_init(&df->lock);
++	spin_lock_init(&df->stat_lock);
+ 	df->suspended = true;
++	df->cur_hw_freq = gpu->fast_rate;
++	df->sample_rate = 19200000UL;
++	atomic_set(&df->vblank_missed, 0);
+ 
+ 	ret = dev_pm_qos_add_request(&gpu->pdev->dev, &df->boost_freq,
+ 				     DEV_PM_QOS_MIN_FREQUENCY, 0);
+@@ -192,6 +422,9 @@
+ 		return;
+ 	}
+ 
++	INIT_DELAYED_WORK(&df->boost_expire_work,
++			  msm_devfreq_boost_expire_work);
++
+ 	msm_devfreq_profile.initial_freq = gpu->fast_rate;
+ 
+ 	/*
+@@ -204,7 +437,9 @@
+ 	msm_devfreq_profile.max_state = 0;
+ 
+ 	df->devfreq = devm_devfreq_add_device(&gpu->pdev->dev,
+-			&msm_devfreq_profile, DEVFREQ_GOV_SIMPLE_ONDEMAND,
++			&msm_devfreq_profile,
++			msm_devfreq_gov_registered ?
++				MSM_DEVFREQ_GOV_NAME : DEVFREQ_GOV_SIMPLE_ONDEMAND,
+ 			&priv->gpu_devfreq_config);
+ 
+ 	if (IS_ERR(df->devfreq)) {
+@@ -216,10 +451,6 @@
+ 
+ 	devfreq_suspend_device(df->devfreq);
+ 
+-	if (device_create_file(&df->devfreq->dev, &dev_attr_gpu_busy_percentage))
+-		DRM_DEV_WARN(&gpu->pdev->dev,
+-			     "Couldn't create gpu_busy_percentage sysfs\n");
+-
+ 	gpu->cooling = of_devfreq_cooling_register(gpu->pdev->dev.of_node, df->devfreq);
+ 	if (IS_ERR(gpu->cooling)) {
+ 		DRM_DEV_ERROR(&gpu->pdev->dev,
+@@ -227,8 +458,6 @@
+ 		gpu->cooling = NULL;
+ 	}
+ 
+-	msm_hrtimer_work_init(&df->boost_work, gpu->worker, msm_devfreq_boost_work,
+-			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 	msm_hrtimer_work_init(&df->idle_work, gpu->worker, msm_devfreq_idle_work,
+ 			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ }
+@@ -239,12 +468,6 @@
+ 	kthread_cancel_work_sync(&df->idle_work.work);
+ }
+ 
+-static void cancel_boost_work(struct msm_gpu_devfreq *df)
+-{
+-	hrtimer_cancel(&df->boost_work.timer);
+-	kthread_cancel_work_sync(&df->boost_work.work);
+-}
+-
+ void msm_devfreq_cleanup(struct msm_gpu *gpu)
+ {
+ 	struct msm_gpu_devfreq *df = &gpu->devfreq;
+@@ -252,6 +475,8 @@
+ 	if (!has_devfreq(gpu))
+ 		return;
+ 
++	cancel_idle_work(df);
++	cancel_delayed_work_sync(&df->boost_expire_work);
+ 	devfreq_cooling_unregister(gpu->cooling);
+ 	dev_pm_qos_remove_request(&df->boost_freq);
+ }
+@@ -259,16 +484,23 @@
+ void msm_devfreq_resume(struct msm_gpu *gpu)
+ {
+ 	struct msm_gpu_devfreq *df = &gpu->devfreq;
+-	unsigned long sample_rate;
++	unsigned long sample_rate = 0;
++	unsigned long irq_flags;
+ 
+ 	if (!has_devfreq(gpu))
+ 		return;
+ 
+-	mutex_lock(&df->lock);
+-	df->busy_cycles = gpu->funcs->gpu_busy(gpu, &sample_rate);
++	spin_lock_irqsave(&df->stat_lock, irq_flags);
++	df->last_gmu_cycles = gpu->funcs->gpu_busy(gpu, &sample_rate);
++	if (sample_rate)
++		df->sample_rate = sample_rate;
+ 	df->time = ktime_get();
++	df->acc_busy_cycles = 0;
++	df->acc_freq_cycles = 0;
+ 	df->suspended = false;
+-	mutex_unlock(&df->lock);
++	if (!df->cur_hw_freq)
++		df->cur_hw_freq = df->idle_freq ? df->idle_freq : gpu->fast_rate;
++	spin_unlock_irqrestore(&df->stat_lock, irq_flags);
+ 
+ 	devfreq_resume_device(df->devfreq);
+ }
+@@ -276,57 +508,70 @@
+ void msm_devfreq_suspend(struct msm_gpu *gpu)
+ {
+ 	struct msm_gpu_devfreq *df = &gpu->devfreq;
++	unsigned long irq_flags;
+ 
+ 	if (!has_devfreq(gpu))
+ 		return;
+ 
+-	mutex_lock(&df->lock);
++	spin_lock_irqsave(&df->stat_lock, irq_flags);
++	msm_devfreq_account_cycles_locked(gpu);
+ 	df->suspended = true;
+-	mutex_unlock(&df->lock);
++	df->cur_hw_freq = 0;
++	spin_unlock_irqrestore(&df->stat_lock, irq_flags);
+ 
+ 	devfreq_suspend_device(df->devfreq);
+ 
+ 	cancel_idle_work(df);
+-	cancel_boost_work(df);
++	cancel_delayed_work_sync(&df->boost_expire_work);
++	dev_pm_qos_update_request(&df->boost_freq, 0);
+ }
+ 
+-static void msm_devfreq_boost_work(struct kthread_work *work)
++static void msm_devfreq_boost_expire_work(struct work_struct *work)
+ {
+-	struct msm_gpu_devfreq *df = container_of(work,
+-			struct msm_gpu_devfreq, boost_work.work);
++	struct msm_gpu_devfreq *df = container_of(to_delayed_work(work),
++			struct msm_gpu_devfreq, boost_expire_work);
+ 
+ 	dev_pm_qos_update_request(&df->boost_freq, 0);
+ }
+ 
+-void msm_devfreq_boost(struct msm_gpu *gpu, unsigned factor)
++void msm_devfreq_boost(struct msm_gpu *gpu, unsigned int steps)
+ {
+ 	struct msm_gpu_devfreq *df = &gpu->devfreq;
+-	uint64_t freq;
++	unsigned long min_freq, max_freq;
++	unsigned long freq;
++	u64 khz;
+ 
+-	if (!has_devfreq(gpu))
++	if (!has_devfreq(gpu) || !steps)
+ 		return;
+ 
+ 	freq = get_freq(gpu);
+-	freq *= factor;
++	freq = msm_devfreq_step_opp_up(&gpu->pdev->dev, freq, steps);
++
++	mutex_lock(&df->devfreq->lock);
++	devfreq_get_freq_range(df->devfreq, &min_freq, &max_freq);
++	mutex_unlock(&df->devfreq->lock);
++
++	freq = clamp(freq, min_freq, max_freq);
+ 
+ 	/*
+-	 * A nice little trap is that PM QoS operates in terms of KHz,
+-	 * while devfreq operates in terms of Hz:
++	 * PM QoS operates in kHz while devfreq and OPP operate in Hz.
+ 	 */
+-	do_div(freq, HZ_PER_KHZ);
+-
+-	dev_pm_qos_update_request(&df->boost_freq, freq);
++	khz = div_u64(freq, HZ_PER_KHZ);
+ 
+-	msm_hrtimer_queue_work(&df->boost_work,
+-			       ms_to_ktime(msm_devfreq_profile.polling_ms),
+-			       HRTIMER_MODE_REL);
++	dev_pm_qos_update_request(&df->boost_freq, (s32)khz);
++	mod_delayed_work(system_wq, &df->boost_expire_work,
++			 msecs_to_jiffies(MSM_DEVFREQ_BOOST_MS));
+ }
+ 
+ void msm_devfreq_active(struct msm_gpu *gpu)
+ {
+ 	struct msm_gpu_devfreq *df = &gpu->devfreq;
+-	unsigned int idle_time;
++	struct dev_pm_opp *opp;
++	unsigned long min_freq, max_freq;
+ 	unsigned long target_freq;
++	unsigned long irq_flags;
++	bool suspended, need_set = false;
++	s64 idle_ms;
+ 
+ 	if (!has_devfreq(gpu))
+ 		return;
+@@ -342,40 +587,68 @@
+ 	 */
+ 	mutex_lock(&df->devfreq->lock);
+ 
++	spin_lock_irqsave(&df->stat_lock, irq_flags);
+ 	target_freq = df->idle_freq;
+-
+-	idle_time = ktime_to_ms(ktime_sub(ktime_get(), df->idle_time));
+-
++	idle_ms = df->idle_start_ktime ?
++		ktime_ms_delta(ktime_get(), df->idle_start_ktime) : 0;
++	if (idle_ms < 0)
++		idle_ms = 0;
+ 	df->idle_freq = 0;
+-
+-	/*
+-	 * We could have become active again before the idle work had a
+-	 * chance to run, in which case the df->idle_freq would have
+-	 * still been zero.  In this case, no need to change freq.
+-	 */
+-	if (target_freq)
+-		msm_devfreq_target(&gpu->pdev->dev, &target_freq, 0);
++	if (idle_ms > MSM_DEVFREQ_IDLE_DECAY_DELAY_MS)
++		df->long_idle_reset = true;
++	spin_unlock_irqrestore(&df->stat_lock, irq_flags);
++
++	if (target_freq) {
++		devfreq_get_freq_range(df->devfreq, &min_freq, &max_freq);
++
++		if (idle_ms > MSM_DEVFREQ_IDLE_DECAY_DELAY_MS) {
++			unsigned int steps;
++
++			steps = (unsigned int)div_u64(
++				(u64)(idle_ms - MSM_DEVFREQ_IDLE_DECAY_DELAY_MS),
++				MSM_DEVFREQ_IDLE_DECAY_STEP_MS) + 1;
++			if (steps > 32)
++				steps = 32;
++
++			target_freq = msm_devfreq_step_opp_down(&gpu->pdev->dev,
++								target_freq,
++								steps);
++			if (target_freq < min_freq)
++				target_freq = min_freq;
++		}
++
++		opp = devfreq_recommended_opp(&gpu->pdev->dev, &target_freq, 0);
++		if (!IS_ERR(opp)) {
++			spin_lock_irqsave(&df->stat_lock, irq_flags);
++			if (target_freq != df->cur_hw_freq) {
++				msm_devfreq_account_cycles_locked(gpu);
++				df->cur_hw_freq = target_freq;
++				need_set = true;
++			}
++			suspended = df->suspended;
++			spin_unlock_irqrestore(&df->stat_lock, irq_flags);
++
++			if (need_set)
++				msm_devfreq_hw_set_freq(gpu, opp, target_freq,
++							suspended);
++			dev_pm_opp_put(opp);
++		}
++	}
+ 
+ 	mutex_unlock(&df->devfreq->lock);
+-
+-	/*
+-	 * If we've been idle for a significant fraction of a polling
+-	 * interval, then we won't meet the threshold of busyness for
+-	 * the governor to ramp up the freq.. so give some boost
+-	 */
+-	if (idle_time > msm_devfreq_profile.polling_ms) {
+-		msm_devfreq_boost(gpu, 2);
+-	}
+ }
+ 
+-
+ static void msm_devfreq_idle_work(struct kthread_work *work)
+ {
+ 	struct msm_gpu_devfreq *df = container_of(work,
+ 			struct msm_gpu_devfreq, idle_work.work);
+ 	struct msm_gpu *gpu = container_of(df, struct msm_gpu, devfreq);
+ 	struct msm_drm_private *priv = gpu->dev->dev_private;
+-	unsigned long idle_freq, target_freq = 0;
++	struct dev_pm_opp *opp = ERR_PTR(-ENODEV);
++	unsigned long min_freq = 0;
++	unsigned long irq_flags;
++	bool need_clamp = false;
++	bool suspended = false;
+ 
+ 	/*
+ 	 * Hold devfreq lock to synchronize with get_dev_status()/
+@@ -383,13 +656,27 @@
+ 	 */
+ 	mutex_lock(&df->devfreq->lock);
+ 
+-	idle_freq = get_freq(gpu);
+-
+ 	if (priv->gpu_clamp_to_idle)
+-		msm_devfreq_target(&gpu->pdev->dev, &target_freq, 0);
++		opp = devfreq_recommended_opp(&gpu->pdev->dev, &min_freq, 0);
+ 
+-	df->idle_time = ktime_get();
+-	df->idle_freq = idle_freq;
++	spin_lock_irqsave(&df->stat_lock, irq_flags);
++	df->idle_start_ktime = ktime_get();
++	df->idle_freq = df->cur_hw_freq ? df->cur_hw_freq : df->idle_freq;
++	msm_devfreq_account_cycles_locked(gpu);
++
++	if (priv->gpu_clamp_to_idle && !IS_ERR(opp) &&
++	    min_freq != df->cur_hw_freq) {
++		df->cur_hw_freq = min_freq;
++		suspended = df->suspended;
++		need_clamp = true;
++	}
++	spin_unlock_irqrestore(&df->stat_lock, irq_flags);
++
++	if (need_clamp)
++		msm_devfreq_hw_set_freq(gpu, opp, min_freq, suspended);
++
++	if (!IS_ERR(opp))
++		dev_pm_opp_put(opp);
+ 
+ 	mutex_unlock(&df->devfreq->lock);
+ }
+diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
+--- a/drivers/gpu/drm/msm/msm_drv.c
++++ b/drivers/gpu/drm/msm/msm_drv.c
+@@ -1135,12 +1135,14 @@ static int __init msm_drm_register(void)
+ 	adreno_register();
+ 	msm_mdp4_register();
+ 	msm_mdss_register();
++	msm_devfreq_governor_init();
+ 
+ 	return 0;
+ }
+ 
+ static void __exit msm_drm_unregister(void)
+ {
+ 	DBG("fini");
++	msm_devfreq_governor_exit();
+ 	msm_mdss_unregister();
+ 	msm_mdp4_unregister();

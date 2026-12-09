@@ -1465,3 +1465,8 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   source: armada
   upstream: local
   notes: Switches qpnp-smb5 charge_behaviour to BYPASS_VOTER and adds POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD with CHARGE_LIMIT_VOTER.
+
+- `patches/1336-drm-msm-gpu-devfreq-proportional-governor-and-early-deadline.patch`
+  source: armada
+  upstream: local
+  notes: Adds msm_ondemand GPU devfreq governor with cycle-weighted effective frequency, asymmetric EMA utilization, +2 OPP step cap, idle decay, and early vblank fence deadline miss detection.
