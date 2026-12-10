@@ -1470,3 +1470,8 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   source: armada
   upstream: local
   notes: Adds msm_ondemand GPU devfreq governor with cycle-weighted effective frequency, asymmetric EMA utilization, +2 OPP step cap, idle decay, and early vblank fence deadline miss detection.
+
+- `patches/1337-power-supply-port-joyeuse-qpnp-qg.patch`
+  source: armada
+  upstream: local
+  notes: Ports the downstream Xiaomi SM6250 PM6150 qpnp-qg fuel gauge with an in-kernel FIFO coulomb/OCV/cutoff loop and removes DEBUG log spam from smb1398-charger.c.

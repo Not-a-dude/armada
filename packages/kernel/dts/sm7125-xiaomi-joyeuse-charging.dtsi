@@ -246,15 +246,62 @@
 		};
 
 	};
+
+	joyeuse_qg: qpnp,qg {
+		compatible = "qcom,qpnp-qg";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		qcom,pmic-revid = <&joyeuse_pmic_rev>;
+		qcom,battery-data = <&joyeuse_battery_profiles>;
+		xiaomi,battery-auth = <&joyeuse_battery_auth>;
+		xiaomi,software-fastcharge;
+
+		io-channels = <&pm6150_adc ADC5_BAT_THERM_100K_PU>,
+			      <&pm6150_adc ADC5_BAT_ID_100K_PU>;
+		io-channel-names = "batt-therm",
+				   "batt-id";
+
+		qcom,vbatt-cutoff-mv = <3400>;
+		qcom,vbatt-low-mv = <3500>;
+		qcom,vbatt-low-cold-mv = <3700>;
+		qcom,vbatt-empty-mv = <3100>;
+		qcom,vbatt-empty-cold-mv = <3100>;
+		qcom,qg-iterm-ma = <350>;
+		qcom,s3-entry-fifo-length = <2>;
+		qcom,s3-entry-ibat-ua = <100000>;
+		qcom,qg-fast-chg-config;
+		qcom,tcss-enable;
+		qcom,tcss-entry-soc = <90>;
+		qcom,hold-soc-while-full;
+		qcom,linearize-soc;
+		qcom,use-s7-ocv;
+		qcom,cl-feedback-on;
+		qcom,soc_decimal_rate = <20 300 40 300 60 300 80 300 100 300>;
+
+		qcom,qgauge@4800 {
+			reg = <0x4800 0x100>;
+			interrupts =
+				<0x0 0x48 0x0 IRQ_TYPE_EDGE_BOTH>,
+				<0x0 0x48 0x1 IRQ_TYPE_EDGE_BOTH>,
+				<0x0 0x48 0x2 IRQ_TYPE_EDGE_RISING>,
+				<0x0 0x48 0x3 IRQ_TYPE_EDGE_RISING>,
+				<0x0 0x48 0x4 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "qg-batt-missing",
+					  "qg-vbat-low",
+					  "qg-vbat-empty",
+					  "qg-fifo-done",
+					  "qg-good-ocv";
+		};
+
+		qcom,qg-sdam@b600 {
+			reg = <0xb600 0x100>;
+		};
+	};
 };
 
 /delete-node/ &pm6150_charger;
-
-&pm6150_qgauge {
-	qcom,battery-data = <&joyeuse_battery_profiles>;
-	xiaomi,battery-auth = <&joyeuse_battery_auth>;
-	xiaomi,software-fastcharge;
-};
+/delete-node/ &pm6150_qgauge;
 
 &pm6150_typec {
 	qcom,charger = <&joyeuse_smb5>;
