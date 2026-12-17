@@ -626,7 +626,7 @@ new file mode 100644
 +	memset(buf->arr, 0, sizeof(buf->arr));
 +}
 +
-+static int cmp_int(const void *a, const void *b)
++static int fg_cmp_int(const void *a, const void *b)
 +{
 +	return *(int *)a - *(int *)b;
 +}
@@ -648,7 +648,7 @@ new file mode 100644
 +		return -ENOMEM;
 +
 +	memcpy(temp, buf->arr, buf->size * sizeof(*temp));
-+	sort(temp, buf->size, sizeof(*temp), cmp_int, NULL);
++	sort(temp, buf->size, sizeof(*temp), fg_cmp_int, NULL);
 +
 +	if (buf->size % 2)
 +		*median = temp[buf->size / 2];
@@ -1645,11 +1645,12 @@ diff --git a/drivers/power/supply/qcom-joyeuse/qg-core.h b/drivers/power/supply/
 new file mode 100644
 --- /dev/null
 +++ b/drivers/power/supply/qcom-joyeuse/qg-core.h
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,276 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef __QG_CORE_H__
 +#define __QG_CORE_H__
 +
++#include <linux/interrupt.h>
 +#include <linux/kernel.h>
 +#include "fg-alg.h"
 +#include "qg-defs.h"
@@ -1758,6 +1759,7 @@ new file mode 100644
 +	struct delayed_work	soc_monitor_work;
 +	struct delayed_work	force_shutdown_work;
 +	struct work_struct	scale_soc_work;
++	struct work_struct	udata_work;
 +	struct work_struct	qg_status_change_work;
 +	struct delayed_work	qg_sleep_exit_work;
 +	struct delayed_work	profile_load_work;
@@ -2818,7 +2820,7 @@ diff --git a/drivers/power/supply/qcom-joyeuse/qg-soc.c b/drivers/power/supply/q
 new file mode 100644
 --- /dev/null
 +++ b/drivers/power/supply/qcom-joyeuse/qg-soc.c
-@@ -0,0 +1,462 @@
+@@ -0,0 +1,459 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
@@ -3204,8 +3206,8 @@ new file mode 100644
 +	update_msoc(chip);
 +
 +	if (is_scaling_required(chip)) {
-+		alarm_start_relative(&chip->alarm_timer,
-+				ms_to_ktime(chip->next_wakeup_ms));
++		alarm_start_timer(&chip->alarm_timer,
++				ms_to_ktime(chip->next_wakeup_ms), true);
 +	} else {
 +		scale_soc_stop(chip);
 +		goto done_psy;
@@ -3219,16 +3221,13 @@ new file mode 100644
 +	mutex_unlock(&chip->soc_lock);
 +}
 +
-+static enum alarmtimer_restart
-+	qpnp_msoc_timer(struct alarm *alarm, ktime_t now)
++static void qpnp_msoc_timer(struct alarm *alarm, ktime_t now)
 +{
 +	struct qpnp_qg *chip = container_of(alarm,
 +				struct qpnp_qg, alarm_timer);
 +
 +	pm_stay_awake(chip->dev);
 +	schedule_work(&chip->scale_soc_work);
-+
-+	return ALARMTIMER_NORESTART;
 +}
 +
 +int qg_scale_soc(struct qpnp_qg *chip, bool force_soc)
@@ -3254,8 +3253,8 @@ new file mode 100644
 +
 +	if (is_scaling_required(chip)) {
 +		get_next_update_time(chip);
-+		alarm_start_relative(&chip->alarm_timer,
-+					ms_to_ktime(chip->next_wakeup_ms));
++		alarm_start_timer(&chip->alarm_timer,
++					ms_to_ktime(chip->next_wakeup_ms), true);
 +	} else {
 +		scale_soc_stop(chip);
 +		goto done_psy;
@@ -3839,7 +3838,7 @@ diff --git a/drivers/power/supply/qcom-joyeuse/qpnp-qg.c b/drivers/power/supply/
 new file mode 100644
 --- /dev/null
 +++ b/drivers/power/supply/qcom-joyeuse/qpnp-qg.c
-@@ -0,0 +1,5042 @@
+@@ -0,0 +1,5067 @@
 +/* Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
 + * Copyright (C) 2020 XiaoMi, Inc.
 + *
@@ -3904,6 +3903,8 @@ new file mode 100644
 +static int qg_sanitize_sdam(struct qpnp_qg *chip);
 +static int qg_setup_battery(struct qpnp_qg *chip);
 +static int qg_post_init(struct qpnp_qg *chip);
++static void qg_kernel_algo_update(struct qpnp_qg *chip);
++static int qg_get_learned_capacity(void *data, int64_t *learned_cap_uah);
 +
 +static bool is_battery_present(struct qpnp_qg *chip)
 +{
@@ -3937,19 +3938,19 @@ new file mode 100644
 +	switch (type) {
 +	case S3_GOOD_OCV:
 +		addr = QG_S3_GOOD_OCV_V_DATA0_REG;
-+		strlcpy(ocv_name, "S3_GOOD_OCV", 20);
++		strscpy(ocv_name, "S3_GOOD_OCV", 20);
 +		break;
 +	case S7_PON_OCV:
 +		addr = QG_S7_PON_OCV_V_DATA0_REG;
-+		strlcpy(ocv_name, "S7_PON_OCV", 20);
++		strscpy(ocv_name, "S7_PON_OCV", 20);
 +		break;
 +	case S3_LAST_OCV:
 +		addr = QG_LAST_S3_SLEEP_V_DATA0_REG;
-+		strlcpy(ocv_name, "S3_LAST_OCV", 20);
++		strscpy(ocv_name, "S3_LAST_OCV", 20);
 +		break;
 +	case SDAM_PON_OCV:
 +		addr = QG_SDAM_PON_OCV_OFFSET;
-+		strlcpy(ocv_name, "SDAM_PON_OCV", 20);
++		strscpy(ocv_name, "SDAM_PON_OCV", 20);
 +		break;
 +	default:
 +		pr_err("Invalid OCV type %d\n", type);
@@ -5354,10 +5355,6 @@ new file mode 100644
 +{
 +	struct qpnp_qg *chip = data;
 +
-+	/* ignore if the QG device is not open */
-+	if (!chip->qg_device_open)
-+		return 0;
-+
 +	if (awake)
 +		pm_stay_awake(chip->dev);
 +	else
@@ -6074,6 +6071,38 @@ new file mode 100644
 +	return rc;
 +}
 +
++static int qg_get_ocv(struct qpnp_qg *chip, int *ocv_uv)
++{
++	u32 sdam_ocv = 0;
++
++	if (chip->udata.param[QG_OCV_UV].valid) {
++		*ocv_uv = chip->udata.param[QG_OCV_UV].data;
++		return 0;
++	}
++
++	if (!qg_sdam_read(SDAM_OCV_UV, &sdam_ocv) && sdam_ocv) {
++		*ocv_uv = sdam_ocv;
++		return 0;
++	}
++
++	return qg_get_battery_voltage(chip, ocv_uv);
++}
++
++static int qg_get_resistance_now(struct qpnp_qg *chip, int *res_uohm)
++{
++	if (chip->esr_actual != -EINVAL) {
++		*res_uohm = chip->esr_actual;
++		return 0;
++	}
++
++	if (chip->esr_nominal != -EINVAL) {
++		*res_uohm = chip->esr_nominal;
++		return 0;
++	}
++
++	return -ENODATA;
++}
++
 +static int qg_psy_get_property(struct power_supply *psy,
 +			       enum power_supply_property psp,
 +			       union power_supply_propval *pval)
@@ -6202,9 +6231,6 @@ new file mode 100644
 +	case POWER_SUPPLY_PROP_TIME_TO_EMPTY_NOW:
 +		rc = ttf_get_time_to_empty(chip->ttf, &pval->intval);
 +		break;
-+	case POWER_SUPPLY_PROP_RESISTANCE:
-+		rc = qg_get_battery_resistance(chip, &pval->intval);
-+		break;
 +	case POWER_SUPPLY_PROP_RESISTANCE_ID:
 +		pval->intval = chip->batt_id_ohm;
 +		break;
@@ -6276,7 +6302,6 @@ new file mode 100644
 +	POWER_SUPPLY_PROP_TIME_TO_FULL_NOW,
 +	POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG,
 +	POWER_SUPPLY_PROP_TIME_TO_EMPTY_NOW,
-+	POWER_SUPPLY_PROP_RESISTANCE,
 +	POWER_SUPPLY_PROP_RESISTANCE_ID,
 +	POWER_SUPPLY_PROP_RESISTANCE_NOW,
 +	POWER_SUPPLY_PROP_DEBUG_BATTERY,
@@ -6718,11 +6743,10 @@ new file mode 100644
 +
 +static int qg_init_psy(struct qpnp_qg *chip)
 +{
-+	struct power_supply_config qg_psy_cfg;
++	struct power_supply_config qg_psy_cfg = {};
 +	int rc;
 +
 +	qg_psy_cfg.drv_data = chip;
-+	qg_psy_cfg.of_node = NULL;
 +	qg_psy_cfg.supplied_to = NULL;
 +	qg_psy_cfg.num_supplicants = 0;
 +	chip->qg_psy = devm_power_supply_register(chip->dev,
@@ -7069,42 +7093,42 @@ new file mode 100644
 +	ocv_uv = shutdown[SDAM_OCV_UV];
 +	soc = shutdown[SDAM_SOC];
 +	soc_raw = shutdown[SDAM_SOC] * 100;
-+	strlcpy(ocv_type, "SHUTDOWN_SOC", 20);
++	strscpy(ocv_type, "SHUTDOWN_SOC", 20);
 +	qg_dbg(chip, QG_DEBUG_PON, "Using SHUTDOWN_SOC @ PON\n");
 +
 +use_pon_ocv:
 +	if (chip->wa_flags & QG_PON_OCV_WA) {
 +		if (ocv[S3_LAST_OCV].ocv_raw == FIFO_V_RESET_VAL) {
 +			if (!ocv[SDAM_PON_OCV].ocv_uv) {
-+				strlcpy(ocv_type, "S7_PON_SOC", 20);
++				strscpy(ocv_type, "S7_PON_SOC", 20);
 +				ocv_uv = ocv[S7_PON_OCV].ocv_uv;
 +			} else if (ocv[SDAM_PON_OCV].ocv_uv <=
 +					ocv[S7_PON_OCV].ocv_uv) {
-+				strlcpy(ocv_type, "S7_PON_SOC", 20);
++				strscpy(ocv_type, "S7_PON_SOC", 20);
 +				ocv_uv = ocv[S7_PON_OCV].ocv_uv;
 +			} else if (!shutdown[SDAM_VALID] &&
 +				((ocv[SDAM_PON_OCV].ocv_uv -
 +					ocv[S7_PON_OCV].ocv_uv) >
 +					S7_ERROR_MARGIN_UV)) {
-+				strlcpy(ocv_type, "S7_PON_SOC", 20);
++				strscpy(ocv_type, "S7_PON_SOC", 20);
 +				ocv_uv = ocv[S7_PON_OCV].ocv_uv;
 +			} else {
-+				strlcpy(ocv_type, "SDAM_PON_SOC", 20);
++				strscpy(ocv_type, "SDAM_PON_SOC", 20);
 +				ocv_uv = ocv[SDAM_PON_OCV].ocv_uv;
 +			}
 +		} else {
 +			if (ocv[S3_LAST_OCV].ocv_uv >=
 +					ocv[S7_PON_OCV].ocv_uv) {
-+				strlcpy(ocv_type, "S3_LAST_SOC", 20);
++				strscpy(ocv_type, "S3_LAST_SOC", 20);
 +				ocv_uv = ocv[S3_LAST_OCV].ocv_uv;
 +			} else {
-+				strlcpy(ocv_type, "S7_PON_SOC", 20);
++				strscpy(ocv_type, "S7_PON_SOC", 20);
 +				ocv_uv = ocv[S7_PON_OCV].ocv_uv;
 +			}
 +		}
 +	} else {
 +		/* Use S7 PON OCV */
-+		strlcpy(ocv_type, "S7_PON_SOC", 20);
++		strscpy(ocv_type, "S7_PON_SOC", 20);
 +		ocv_uv = ocv[S7_PON_OCV].ocv_uv;
 +	}
 +
@@ -7144,7 +7168,7 @@ new file mode 100644
 +		soc = calcualte_soc < shutdown[SDAM_SOC] ? (shutdown[SDAM_SOC] - 1) : shutdown[SDAM_SOC];
 +		soc = (soc == 0) ? 1 : soc;
 +		ocv_uv = shutdown[SDAM_OCV_UV];
-+		strlcpy(ocv_type, "SHUTDOWN_SOC", 20);
++		strscpy(ocv_type, "SHUTDOWN_SOC", 20);
 +		qg_dbg(chip, QG_DEBUG_PON, "Using SHUTDOWN_SOC @ PON\n");
 +	} else {
 +		soc = calcualte_soc;

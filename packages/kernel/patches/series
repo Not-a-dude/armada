@@ -440,3 +440,4 @@ v2_20260420_neil_armstrong_arm64_qcom_sm8650_misc_enhancements.patch
 1334-power-supply-qcom-pm8150b-charge-behaviour.patch
 1335-power-supply-qpnp-smb5-charge-limit-and-bypass-voter.patch
 1336-drm-msm-gpu-devfreq-proportional-governor-and-early-deadline.patch
+1337-power-supply-port-joyeuse-qpnp-qg.patch
