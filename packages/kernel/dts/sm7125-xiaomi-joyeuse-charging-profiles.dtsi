@@ -49,16 +49,6 @@ qcom,SUNWODA_5020mAh {
 
 	qcom,fcc1-temp-lut {
 		qcom,lut-col-legend = <0 10 25 40 50>;
-		qcom,lut-data = <4777 4893 5007 5053 5072>;
-	};
-
-	qcom,fcc2-temp-lut {
-		qcom,lut-col-legend = <(-10) 0 10 25 40 50>;
-		qcom,lut-data = <4989 4998 5013 5005 5015 5015>;
-	};
-
-	qcom,fcc1-temp-lut {
-		qcom,lut-col-legend = <0 10 25 40 50>;
 		qcom,lut-data = <4851 4973 5054 5082 5091>;
 	};
 
