@@ -25,6 +25,11 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
   source: https://github.com/flightlessmango/MangoHud/commit/2c1dc5283c045e9a7e424dc913fbafcdcc7e3be1
 - `patches/0010-msm-report-gpu-memory.patch`
   source: armada
-  notes: Adapted from https://github.com/flightlessmango/MangoHud/pull/2073 to use per-client memory for the VRAM row and preserve the Qualcomm msm alias.
-- `patches/0011-gpu-fdinfo-read-mainline-msm-load.patch`
+  notes: The msm memory-type part is adapted from
+  https://github.com/flightlessmango/MangoHud/pull/2073. Armada uses the
+  process GPU memory for the VRAM row, since msm has no system-wide VRAM
+  counter.
+- `patches/0011-mangoapp-fit-the-overlay-window-around-the-HUD.patch`
+  source: armada
+- `patches/0012-gpu-fdinfo-read-mainline-msm-load.patch`
   source: armada

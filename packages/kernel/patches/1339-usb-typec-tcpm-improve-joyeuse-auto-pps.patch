@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Not-a-dude <honkhonkovic842@gmail.com>
+Date: Mon, 21 Dec 2026 15:25:00 +0700
+Subject: [PATCH] usb: typec: tcpm: enter auto-PPS whenever a 9V APDO is offered
+
+Allow sink-driven auto-PPS negotiation when the partner advertises a PPS
+APDO spanning 9 V, even if the initial fixed contract is 5 V, and use
+the APDO's max_curr (capped at 3 A) instead of the fixed contract limit.
+
+Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
+---
+diff --git a/drivers/usb/typec/tcpm/tcpm.c b/drivers/usb/typec/tcpm/tcpm.c
+index c9a90dd1..e1ce93c4 100644
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -5912,11 +5912,16 @@ static void run_state_machine(struct tcpm_port *port)
+ 
+ 		if (port->tcpc->set_sink_limit && port->explicit_contract &&
+ 		    port->pps_data.supported && !port->pps_data.active &&
+-		    !port->auto_pps_attempted && port->supply_voltage == 9000 &&
++		    !port->auto_pps_attempted &&
++		    port->pps_data.min_volt <= 9000 &&
++		    port->pps_data.max_volt >= 9000 &&
+ 		    port->ams == NONE_AMS) {
+ 			port->auto_pps_attempted = true;
+ 			port->pps_data.req_out_volt = 9000;
+-			port->pps_data.req_op_curr = min(port->current_limit, 3000U);
++			port->pps_data.req_op_curr =
++				min(port->pps_data.max_curr ?
++				    port->pps_data.max_curr : port->current_limit,
++				    3000U);
+ 			port->upcoming_state = SNK_NEGOTIATE_PPS_CAPABILITIES;
+ 			if (!tcpm_ams_start(port, POWER_NEGOTIATION))
+ 				break;

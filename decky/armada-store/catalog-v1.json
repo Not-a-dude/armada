@@ -207,6 +207,21 @@
       }
     },
     {
+      "id": "plezy",
+      "name": "Plezy",
+      "summary": "Stream movies and TV from Plex and Jellyfin",
+      "category": "applications",
+      "icon": "https://raw.githubusercontent.com/edde746/plezy/671a0d7b7bf7dacf37dc4a6086b6a9c0734904f7/assets/plezy.png",
+      "note": "Gaming Mode playback requires an Armada image with Gamescope video support. On older images, use Desktop Mode.",
+      "install": {
+        "type": "appimage",
+        "releases": "https://api.github.com/repos/edde746/plezy/releases/latest",
+        "asset": "^plezy-linux-arm64\\.AppImage$",
+        "filename": "Plezy.AppImage",
+        "launchOptions": "if [ -S \"$XDG_RUNTIME_DIR/$GAMESCOPE_WAYLAND_DISPLAY-video\" ]; then export WAYLAND_DISPLAY=\"$GAMESCOPE_WAYLAND_DISPLAY-video\" GDK_BACKEND=wayland XDG_SESSION_TYPE=wayland; fi; %command%"
+      }
+    },
+    {
       "id": "quiver-launcher",
       "name": "Quiver Launcher",
       "summary": "App manager and launcher",
@@ -292,32 +307,47 @@
     },
     {
       "id": "droiddeck-proton",
-      "name": "DroidDeck Proton",
+      "name": "DroidDeck Proton 11",
       "summary": "GE-Proton for ARM64 with Valve bleeding-edge Wine and DroidDeck fixes",
       "category": "compattools",
       "icon": "https://avatars.githubusercontent.com/u/333418672?v=4",
       "install": {
         "type": "compattool",
         "from": "windows",
-        "releases": "https://api.github.com/repos/Droid-Deck/DroidDeck-Proton/releases?per_page=20",
-        "asset": "^DroidDeck-Proton-[0-9.-]+-aarch64\\.tar\\.gz$",
-        "checksum": "^DroidDeck-Proton-[0-9.-]+-aarch64\\.sha512sum$",
+        "releases": "https://api.github.com/repos/Droid-Deck/DroidDeck-Proton/releases?per_page=50",
+        "asset": "^DroidDeck-Proton-11-[0-9.]+-aarch64\\.tar\\.gz$",
+        "checksum": "^DroidDeck-Proton-11-[0-9.]+-aarch64\\.sha512sum$",
         "version": "^DroidDeck-Proton-(.+)$"
       }
     },
     {
       "id": "ge-proton",
-      "name": "GE-Proton",
+      "name": "GE-Proton 11",
       "summary": "Proton with extra game fixes and media codecs",
       "category": "compattools",
       "icon": "https://avatars.githubusercontent.com/u/11287837?v=4",
       "install": {
         "type": "compattool",
         "from": "windows",
-        "releases": "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases?per_page=10",
-        "asset": "^GE-Proton[0-9]+-[0-9]+-aarch64\\.tar\\.gz$",
-        "checksum": "^GE-Proton[0-9]+-[0-9]+-aarch64\\.sha512sum$",
+        "releases": "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases?per_page=50",
+        "asset": "^GE-Proton11-[0-9]+-aarch64\\.tar\\.gz$",
+        "checksum": "^GE-Proton11-[0-9]+-aarch64\\.sha512sum$",
         "version": "^GE-Proton(.+)$"
+      }
+    },
+    {
+      "id": "proton-cachyos-11.0-arm64",
+      "name": "Proton CachyOS 11",
+      "summary": "Proton 11 with CachyOS's game fixes and a newer DXVK",
+      "category": "compattools",
+      "icon": "https://avatars.githubusercontent.com/u/85452089?v=4",
+      "install": {
+        "type": "compattool",
+        "from": "windows",
+        "releases": "https://api.github.com/repos/CachyOS/proton-cachyos/releases?per_page=50",
+        "asset": "^proton-cachyos-11\\.0-[0-9]+-slr-arm64\\.tar\\.xz$",
+        "checksum": "^proton-cachyos-11\\.0-[0-9]+-slr-arm64\\.sha512sum$",
+        "version": "^cachyos-(.+)$"
       }
     },
     {

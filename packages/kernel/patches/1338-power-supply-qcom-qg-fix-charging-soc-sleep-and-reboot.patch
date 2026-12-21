@@ -1,0 +1,527 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Not-a-dude <honkhonkovic842@gmail.com>
+Date: Mon, 21 Dec 2026 15:25:00 +0700
+Subject: [PATCH] power: supply: qcom_qg: fix charging SOC updates, s2idle recovery, and warm reboots
+
+On Joyeuse, qcom_qg previously capped sleep integration at 30 seconds,
+rejected valid SDAM_SOC against a stale cold-boot S7_PON_OCV on warm
+reboots, sampled slow S2 average current/voltage registers, and only
+applied OCV drift correction after 10 minutes below 100 mA.
+
+Sample QG_LAST_ADC_V paired with QG_LAST_BURST_AVG_I (under a dedicated
+reg_lock), widen the IR-drop clamp to +/-750 mV for 33W MiPPS charging,
+recover sleep charge/drain using S3_GOOD_OCV or bounded live OCV on
+resume, apply smooth monotonic OCV drift correction while charging and
+discharging, keep SDAM_VALID updated continuously on Joyeuse, initialize
+status on probe, and trigger debounced refreshes when USB, battery, or
+charge-pump supplies change.
+
+Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
+---
+diff --git a/drivers/power/supply/qcom_qg.c b/drivers/power/supply/qcom_qg.c
+index 7cda6d2b..68205d77 100644
+--- a/drivers/power/supply/qcom_qg.c
++++ b/drivers/power/supply/qcom_qg.c
+@@ -32,7 +32,10 @@
+ #define QG_ADC_IBAT_10A			0x04
+ #define QG_DATA_CTL2_REG		0x42
+ #define QG_BURST_AVG_HOLD_BIT		BIT(0)
++#define QG_STATUS2_REG			0x09
++#define QG_GOOD_OCV_BIT			BIT(1)
+ #define QG_S7_PON_OCV_V_DATA0_REG	0x70 /* 2-byte 0x70-0x71 */
++#define QG_S3_GOOD_OCV_V_DATA0_REG	0x74 /* 2-byte 0x74-0x75 */
+ #define QG_S2_NORMAL_AVG_V_DATA0_REG	0x80 /* 2-byte 0x80-0x81 */
+ #define QG_S2_NORMAL_AVG_I_DATA0_REG	0x82 /* 2-byte 0x82-0x83 */
+ #define QG_LAST_ADC_V_DATA0_REG		0xc0 /* 2-byte 0xc0-0xc1 */
+@@ -54,7 +57,10 @@
+ #define QG_REFRESH_MS			5000
+ #define QG_CAPACITY_UAH		5020000
+ #define QG_REST_CURRENT_UA		100000
+-#define QG_REST_TIME_S			600
++#define QG_REST_TIME_S			60
++#define QG_REST_STEP_S			30
++#define QG_TAPER_HOLD_UA		250000
++#define QG_SLEEP_RECOVERY_S		30
+ 
+ /*
+  * J6B NVT 5020 mAh OCV-vs-SoC profile, from the OEM
+@@ -323,7 +329,7 @@ static u32 compute_live_ocv(u32 v_now_uv, s32 i_ua_qg_raw, int temp_dc,
+ 				: lerp_s32(temp_dc, t_lo, t_hi, r_lo, r_hi);
+ 
+ 	drop_uv = ((s64)i_ua_qg_raw * (s64)r_mohm) / 1000;
+-	drop_uv = clamp_val(drop_uv, -500000, 500000);
++	drop_uv = clamp_val(drop_uv, -750000, 750000);
+ 	ocv_uv = (s64)v_now_uv + drop_uv;
+ 
+ 	if (ocv_uv < 3000000)
+@@ -372,6 +378,7 @@ struct qcom_qg_chip {
+ 	struct delayed_work refresh_work;
+ 	struct notifier_block nb;
+ 
++	struct mutex reg_lock;
+ 	struct mutex soc_lock;
+ 	int soc_centi;
+ 	int reported_soc;
+@@ -391,6 +398,11 @@ struct qcom_qg_chip {
+ 	u64 last_sample_s;
+ 	u64 rest_start_s;
+ 	u64 last_ocv_correction_s;
++	unsigned long last_update_jiffies;
++	unsigned long last_notify_jiffies;
++	int last_notified_soc;
++	int last_notified_status;
++	bool last_notified_plugged;
+ };
+ 
+ static bool qcom_qg_is_cable_plugged(struct qcom_qg_chip *chip)
+@@ -434,12 +446,12 @@ static int qcom_qg_get_burst_current(struct qcom_qg_chip *chip, int *val)
+ 	unsigned int ctl = chip->base + QG_DATA_CTL2_REG;
+ 	int ret, release;
+ 
+-	mutex_lock(&chip->soc_lock);
++	mutex_lock(&chip->reg_lock);
+ 	ret = regmap_set_bits(chip->regmap, ctl, QG_BURST_AVG_HOLD_BIT);
+ 	if (!ret)
+ 		ret = qcom_qg_get_current(chip, QG_LAST_BURST_AVG_I_DATA0_REG, val);
+ 	release = regmap_clear_bits(chip->regmap, ctl, QG_BURST_AVG_HOLD_BIT);
+-	mutex_unlock(&chip->soc_lock);
++	mutex_unlock(&chip->reg_lock);
+ 
+ 	return ret ?: release;
+ }
+@@ -762,97 +774,203 @@ static void qcom_qg_update_cycles(struct qcom_qg_chip *chip, int status,
+ 	}
+ }
+ 
++static bool qcom_qg_read_s3_good_ocv(struct qcom_qg_chip *chip, int *ocv_uv)
++{
++	unsigned int status2 = 0;
++	int val = 0;
++
++	if (regmap_read(chip->regmap, chip->base + QG_STATUS2_REG, &status2))
++		return false;
++	/* QG_STATUS2_REG is sticky; clear it so the next sleep can latch a fresh OCV. */
++	regmap_write(chip->regmap, chip->base + QG_STATUS2_REG, 0);
++
++	if (!(status2 & QG_GOOD_OCV_BIT))
++		return false;
++	if (qcom_qg_get_voltage(chip, QG_S3_GOOD_OCV_V_DATA0_REG, &val))
++		return false;
++	if (val < 2500000 || val > 4500000)
++		return false;
++
++	*ocv_uv = val;
++	return true;
++}
++
+ static int qcom_qg_update_soc(struct qcom_qg_chip *chip)
+ {
+-	int ret, v_now, i_now, t_dc = 250, ocv_soc, next_soc;
++	int ret, v_now, i_now, t_dc = 250, ocv_soc, next_soc, diff;
+ 	int status = POWER_SUPPLY_STATUS_UNKNOWN;
+-	u64 now = ktime_get_boottime_seconds(), elapsed;
++	u64 now = ktime_get_boottime_seconds(), real_elapsed = 0;
++	u32 live_ocv_mv;
+ 	u8 stored_soc;
+-	bool plugged;
++	bool plugged, steep, sleep_recovered = false;
++
++	if (chip->smb5_charger) {
++		ret = qcom_qg_get_voltage(chip, QG_LAST_ADC_V_DATA0_REG, &v_now);
++		if (ret || v_now < 2500000 || v_now > 4700000)
++			ret = qcom_qg_get_voltage(chip, QG_S2_NORMAL_AVG_V_DATA0_REG, &v_now);
++		if (ret)
++			return ret;
++		ret = qcom_qg_get_burst_current(chip, &i_now);
++		if (ret)
++			ret = qcom_qg_get_current(chip, QG_S2_NORMAL_AVG_I_DATA0_REG, &i_now);
++		if (ret)
++			return ret;
++	} else {
++		ret = qcom_qg_get_voltage(chip, QG_S2_NORMAL_AVG_V_DATA0_REG, &v_now);
++		if (ret)
++			return ret;
++		ret = qcom_qg_get_current(chip, QG_S2_NORMAL_AVG_I_DATA0_REG, &i_now);
++		if (ret)
++			return ret;
++	}
+ 
+-	ret = qcom_qg_get_voltage(chip, QG_S2_NORMAL_AVG_V_DATA0_REG, &v_now);
+-	if (ret)
+-		return ret;
+-	ret = qcom_qg_get_current(chip, QG_S2_NORMAL_AVG_I_DATA0_REG, &i_now);
+-	if (ret)
+-		return ret;
+ 	if (chip->batt_therm_chan) {
+ 		int temp_raw;
+ 
+ 		if (!iio_read_channel_processed(chip->batt_therm_chan, &temp_raw))
+ 			t_dc = temp_raw / 100;
+ 	}
+-	ocv_soc = qcom_qg_soc_from_ocv(chip,
+-		compute_live_ocv(v_now, i_now, t_dc, chip->joyeuse), t_dc);
++	live_ocv_mv = compute_live_ocv(v_now, i_now, t_dc, chip->joyeuse);
++	ocv_soc = qcom_qg_soc_from_ocv(chip, live_ocv_mv, t_dc);
+ 	plugged = qcom_qg_is_cable_plugged(chip);
+ 	if (chip->smb5_charger)
+ 		status = qcom_qg_charge_status(chip, plugged);
+ 
+ 	mutex_lock(&chip->soc_lock);
+ 	if (chip->soc_centi < 0) {
+-		int pon_uv = 0, init_ocv_soc = ocv_soc;
+-		u8 sdam_valid = 0, zero = 0;
++		int pon_uv = 0, pon_ocv_soc = ocv_soc;
++		bool pon_valid = false;
++		u8 sdam_valid = 0;
+ 
+ 		if (!qcom_qg_get_voltage(chip, QG_S7_PON_OCV_V_DATA0_REG, &pon_uv) &&
+-		    pon_uv >= 2500000 && pon_uv <= 4500000)
+-			init_ocv_soc = qcom_qg_soc_from_ocv(chip, pon_uv / 1000, t_dc);
++		    pon_uv >= 2500000 && pon_uv <= 4500000) {
++			pon_ocv_soc = qcom_qg_soc_from_ocv(chip, pon_uv / 1000, t_dc);
++			pon_valid = true;
++		}
+ 
+-		chip->soc_centi = init_ocv_soc;
+-		chip->eta_current_ua = i_now;
++		/* Prefer SDAM_SOC when consistent with live OCV (S7_PON_OCV is stale on warm reboots). */
+ 		if (chip->sdam &&
+ 		    nvmem_device_read(chip->sdam, QG_SDAM_VALID_OFFSET,
+ 				      1, &sdam_valid) == 1 && sdam_valid == 1 &&
+ 		    nvmem_device_read(chip->sdam, QG_SDAM_SOC_OFFSET,
+ 				      1, &stored_soc) == 1 && stored_soc <= 100 &&
+-		    abs(stored_soc * 100 - init_ocv_soc) <= 1500)
++		    abs(stored_soc * 100 - ocv_soc) <= 2000) {
+ 			chip->soc_centi = stored_soc * 100;
+-		if (chip->sdam)
+-			nvmem_device_write(chip->sdam, QG_SDAM_VALID_OFFSET,
+-					   1, &zero);
++		} else if (plugged && i_now < -500000 && pon_valid &&
++			   pon_ocv_soc < ocv_soc && ocv_soc - pon_ocv_soc <= 4000) {
++			chip->soc_centi = pon_ocv_soc;
++		} else {
++			chip->soc_centi = ocv_soc;
++		}
++		chip->eta_current_ua = i_now;
+ 		chip->saved_soc = -1;
+ 	} else if (chip->last_sample_s && now > chip->last_sample_s) {
+-		int centipct_ua_s = div_s64((s64)chip->full_uah * 3600, 10000);
+-		s64 delta;
+-
+-		/* Limit integration after suspend; one ADC sample cannot describe sleep. */
+-		elapsed = min_t(u64, now - chip->last_sample_s, 30);
++		real_elapsed = now - chip->last_sample_s;
++		if (real_elapsed <= QG_SLEEP_RECOVERY_S) {
++			int centipct_ua_s = div_s64((s64)chip->full_uah * 3600, 10000);
++			s64 delta;
+ 
+-		if ((i_now < 0) != (chip->eta_current_ua < 0))
++			if ((i_now < 0) != (chip->eta_current_ua < 0))
++				chip->eta_current_ua = i_now;
++			else
++				chip->eta_current_ua += div_s64((s64)(i_now -
++							 chip->eta_current_ua) * real_elapsed, 60);
++			chip->charge_remainder_ua_s += (s64)i_now * real_elapsed;
++			delta = div_s64(chip->charge_remainder_ua_s, centipct_ua_s);
++			chip->charge_remainder_ua_s -= delta * centipct_ua_s;
++			chip->soc_centi -= delta;
++			chip->soc_centi = clamp(chip->soc_centi, 0, 10000);
++		} else {
++			/* Recover charge or drain accumulated during s2idle sleep. */
++			int s3_uv = 0, sleep_ocv_soc = ocv_soc, sleep_diff;
++			bool has_good_ocv = qcom_qg_read_s3_good_ocv(chip, &s3_uv);
++			int max_gain = (int)min_t(u64, 10000ULL,
++				div64_u64(6000000ULL * real_elapsed * 10000ULL,
++					  (u64)chip->full_uah * 3600ULL) + 300ULL);
++			int max_loss = (int)min_t(u64, 10000ULL,
++				div64_u64(2500000ULL * real_elapsed * 10000ULL,
++					  (u64)chip->full_uah * 3600ULL) + 300ULL);
++
++			if (has_good_ocv)
++				sleep_ocv_soc = qcom_qg_soc_from_ocv(chip, s3_uv / 1000, t_dc);
++			sleep_diff = sleep_ocv_soc - chip->soc_centi;
++
++			bool could_have_charged = plugged || chip->was_plugged ||
++						  real_elapsed >= 120;
++
++			if (has_good_ocv) {
++				int step = clamp(sleep_diff, -max_loss,
++						 could_have_charged ? max_gain : 0);
++
++				chip->soc_centi += step;
++				if (step)
++					sleep_recovered = true;
++			} else if ((plugged || chip->was_plugged) && sleep_diff > 200) {
++				chip->soc_centi += min(sleep_diff, max_gain);
++				sleep_recovered = true;
++			} else if (!plugged && sleep_diff < -200) {
++				chip->soc_centi -= min(-sleep_diff, max_loss);
++				sleep_recovered = true;
++			} else if (abs(sleep_diff) >= 1000) {
++				chip->soc_centi += clamp(sleep_diff, -max_loss,
++							 could_have_charged ? max_gain : 0);
++				sleep_recovered = true;
++			}
++			chip->soc_centi = clamp(chip->soc_centi, 0, 10000);
++			chip->charge_remainder_ua_s = 0;
+ 			chip->eta_current_ua = i_now;
+-		else
+-			chip->eta_current_ua += div_s64((s64)(i_now -
+-						 chip->eta_current_ua) * elapsed, 60);
+-		chip->charge_remainder_ua_s += (s64)i_now * elapsed;
+-		delta = div_s64(chip->charge_remainder_ua_s, centipct_ua_s);
+-		chip->charge_remainder_ua_s -= delta * centipct_ua_s;
+-		chip->soc_centi -= delta;
+-		chip->soc_centi = clamp(chip->soc_centi, 0, 10000);
++		}
+ 	}
+ 	chip->last_sample_s = now;
+ 
++	diff = ocv_soc - chip->soc_centi;
++	steep = (ocv_soc >= 5500 || ocv_soc <= 2000 ||
++		 chip->soc_centi >= 5500 || chip->soc_centi <= 2000);
++
+ 	if (abs(i_now) < QG_REST_CURRENT_UA) {
+ 		if (!chip->rest_start_s)
+ 			chip->rest_start_s = now;
+ 		if (now - chip->rest_start_s >= QG_REST_TIME_S &&
+-		    now - chip->last_ocv_correction_s >= QG_REST_TIME_S &&
+-		    abs(ocv_soc - chip->soc_centi) >= 300) {
+-			chip->soc_centi += ocv_soc > chip->soc_centi ? 100 : -100;
++		    now - chip->last_ocv_correction_s >= QG_REST_STEP_S &&
++		    abs(diff) >= 200) {
++			int step = clamp(abs(diff) / 4, 50, 200);
++
++			chip->soc_centi += diff > 0 ? step : -step;
+ 			chip->last_ocv_correction_s = now;
+ 		}
+ 	} else {
+ 		chip->rest_start_s = 0;
++		if (real_elapsed > 0 && real_elapsed <= QG_SLEEP_RECOVERY_S &&
++		    plugged && status == POWER_SUPPLY_STATUS_CHARGING &&
++		    i_now < -QG_REST_CURRENT_UA) {
++			if (diff > 300) {
++				int step = (steep || diff > 1000) ?
++					clamp(diff / 12, 15, 100) : 10;
++
++				chip->soc_centi += step;
++			} else if (diff < -500) {
++				chip->soc_centi -= clamp((-diff) / 16, 10, 40);
++			}
++		} else if (real_elapsed > 0 && real_elapsed <= QG_SLEEP_RECOVERY_S &&
++			   !plugged && i_now > QG_REST_CURRENT_UA) {
++			if ((steep && diff < -400) || diff < -1200)
++				chip->soc_centi -= clamp((-diff) / 12, 15, 100);
++			if (v_now <= 3500000 && chip->soc_centi > 500)
++				chip->soc_centi -= 100;
++		}
+ 	}
+ 
+-	/* Hold 99% until charging has tapered at the top of the cell. */
+-	if (plugged && i_now < 0 && chip->soc_centi >= 9900)
++	/* Hold 99% only while actively charging above taper current. */
++	if (plugged && status == POWER_SUPPLY_STATUS_CHARGING &&
++	    i_now < -QG_TAPER_HOLD_UA && v_now < 4420000 && chip->soc_centi >= 9900)
+ 		chip->soc_centi = 9900;
+-	if (plugged && v_now >= 4430000 && abs(i_now) < QG_REST_CURRENT_UA &&
++	if (plugged && v_now >= 4420000 && abs(i_now) < QG_REST_CURRENT_UA &&
+ 	    chip->rest_start_s && now - chip->rest_start_s >= QG_REST_TIME_S)
+ 		chip->soc_centi = 10000;
+ 	if (chip->smb5_charger) {
+ 		if (status == POWER_SUPPLY_STATUS_FULL) {
+ 			/* JEITA may terminate at a lower float voltage. */
+-			if (ocv_soc >= 9700 || (chip->soc_centi >= 9800 && ocv_soc >= 9000))
++			if (ocv_soc >= 9300 || chip->soc_centi >= 9500)
+ 				chip->soc_centi = 10000;
+ 			else
+ 				status = POWER_SUPPLY_STATUS_NOT_CHARGING;
+@@ -861,15 +966,31 @@ static int qcom_qg_update_soc(struct qcom_qg_chip *chip)
+ 		qcom_qg_update_cycles(chip, status, !plugged ||
+ 				      status == POWER_SUPPLY_STATUS_FULL);
+ 	}
++	chip->soc_centi = clamp(chip->soc_centi, 0, 10000);
+ 	next_soc = DIV_ROUND_CLOSEST(chip->soc_centi, 100);
+-	if (!plugged && next_soc > chip->reported_soc && chip->reported_soc >= 0)
++	if (!sleep_recovered && !plugged && next_soc > chip->reported_soc && chip->reported_soc >= 0)
+ 		next_soc = chip->reported_soc;
++	if (plugged && status == POWER_SUPPLY_STATUS_CHARGING &&
++	    i_now < -QG_REST_CURRENT_UA &&
++	    chip->reported_soc >= 0 && next_soc < chip->reported_soc)
++		next_soc = chip->reported_soc;
+ 	chip->reported_soc = next_soc;
+-	if (chip->saved_soc != next_soc) {
++	chip->was_plugged = plugged;
++	WRITE_ONCE(chip->last_update_jiffies, jiffies);
++	if (chip->sdam && chip->saved_soc != next_soc) {
++		__le32 ocv_le = cpu_to_le32(live_ocv_mv * 1000U);
++		u8 one = 1;
++
+ 		stored_soc = next_soc;
+ 		if (nvmem_device_write(chip->sdam, QG_SDAM_SOC_OFFSET,
+-				       1, &stored_soc) == 1)
++				       1, &stored_soc) == 1) {
++			nvmem_device_write(chip->sdam, QG_SDAM_OCV_OFFSET,
++					   sizeof(ocv_le), &ocv_le);
++			if (chip->joyeuse)
++				nvmem_device_write(chip->sdam, QG_SDAM_VALID_OFFSET,
++						   1, &one);
+ 			chip->saved_soc = next_soc;
++		}
+ 	}
+ 	mutex_unlock(&chip->soc_lock);
+ 	return 0;
+@@ -1027,8 +1147,16 @@ static int qcom_qg_get_property(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
+ 		{
+ 			int v_now = 0, i_now = 0, t_dc = 250;
+-			qcom_qg_get_voltage(chip, QG_S2_NORMAL_AVG_V_DATA0_REG, &v_now);
+-			qcom_qg_get_current(chip, QG_LAST_ADC_I_DATA0_REG, &i_now);
++
++			if (chip->smb5_charger) {
++				if (qcom_qg_get_voltage(chip, QG_LAST_ADC_V_DATA0_REG, &v_now))
++					qcom_qg_get_voltage(chip, QG_S2_NORMAL_AVG_V_DATA0_REG, &v_now);
++				if (qcom_qg_get_burst_current(chip, &i_now))
++					qcom_qg_get_current(chip, QG_LAST_ADC_I_DATA0_REG, &i_now);
++			} else {
++				qcom_qg_get_voltage(chip, QG_S2_NORMAL_AVG_V_DATA0_REG, &v_now);
++				qcom_qg_get_current(chip, QG_LAST_ADC_I_DATA0_REG, &i_now);
++			}
+ 			if (chip->batt_therm_chan) {
+ 				int tr = 0;
+ 				if (!iio_read_channel_processed(chip->batt_therm_chan, &tr))
+@@ -1090,7 +1218,11 @@ static int qcom_qg_get_property(struct power_supply *psy,
+ 		mutex_lock(&chip->soc_lock);
+ 		if (psp == POWER_SUPPLY_PROP_CHARGE_NOW ||
+ 		    psp == POWER_SUPPLY_PROP_CHARGE_COUNTER) {
+-			val->intval = div_s64((s64)chip->soc_centi *
++			int lo = max(0, chip->reported_soc * 100 - 50);
++			int hi = min(10000, chip->reported_soc * 100 + 50);
++			int centi = clamp(chip->soc_centi, lo, hi);
++
++			val->intval = div_s64((s64)centi *
+ 						 chip->full_uah, 10000);
+ 		} else {
+ 			int current_ua = chip->eta_current_ua;
+@@ -1148,10 +1280,27 @@ static void qcom_qg_refresh_work(struct work_struct *w)
+ 	struct qcom_qg_chip *chip = container_of(w, struct qcom_qg_chip,
+ 						 refresh_work.work);
+ 
+-	if (!chip->joyeuse || !qcom_qg_update_soc(chip))
++	if (!chip->joyeuse) {
+ 		power_supply_changed(chip->batt_psy);
++	} else if (!qcom_qg_update_soc(chip)) {
++		int soc = READ_ONCE(chip->reported_soc);
++		int status = READ_ONCE(chip->charge_status);
++		bool plugged = qcom_qg_is_cable_plugged(chip);
++
++		if (soc != chip->last_notified_soc ||
++		    status != chip->last_notified_status ||
++		    plugged != chip->last_notified_plugged ||
++		    time_after(jiffies, chip->last_notify_jiffies +
++			       msecs_to_jiffies(QG_REFRESH_MS))) {
++			chip->last_notified_soc = soc;
++			chip->last_notified_status = status;
++			chip->last_notified_plugged = plugged;
++			chip->last_notify_jiffies = jiffies;
++			power_supply_changed(chip->batt_psy);
++		}
++	}
+ 
+-	schedule_delayed_work(&chip->refresh_work,
++	mod_delayed_work(system_wq, &chip->refresh_work,
+ 		msecs_to_jiffies(chip->joyeuse ? QG_REFRESH_MS : 1000));
+ }
+ 
+@@ -1160,14 +1309,26 @@ static int qcom_qg_notifier(struct notifier_block *nb, unsigned long ev, void *v
+ 	struct qcom_qg_chip *chip = container_of(nb, struct qcom_qg_chip, nb);
+ 	struct power_supply *psy = v;
+ 
+-	if (!psy || !psy->desc || !psy->desc->name)
++	if (!psy || !psy->desc || !psy->desc->name || psy == chip->batt_psy)
+ 		return NOTIFY_OK;
+-	if (psy == chip->batt_psy)
++
++	if (ev != PSY_EVENT_PROP_CHANGED)
+ 		return NOTIFY_OK;
+ 
+-	if (ev == PSY_EVENT_PROP_CHANGED) {
+-		if (!strncmp(psy->desc->name, TCPM_PREFIX, sizeof(TCPM_PREFIX) - 1))
+-			power_supply_changed(chip->batt_psy);
++	if (chip->joyeuse) {
++		const char *name = psy->desc->name;
++
++		if (!strncmp(name, TCPM_PREFIX, sizeof(TCPM_PREFIX) - 1) ||
++		    !strcmp(name, "usb") ||
++		    !strcmp(name, "joyeuse-smb5-batt") ||
++		    !strcmp(name, "charge_pump_master")) {
++			if (time_after(jiffies, READ_ONCE(chip->last_update_jiffies) +
++				       msecs_to_jiffies(1000)))
++				mod_delayed_work(system_wq, &chip->refresh_work,
++						 msecs_to_jiffies(50));
++		}
++	} else if (!strncmp(psy->desc->name, TCPM_PREFIX, sizeof(TCPM_PREFIX) - 1)) {
++		power_supply_changed(chip->batt_psy);
+ 	}
+ 	return NOTIFY_OK;
+ }
+@@ -1270,10 +1431,14 @@ static int qcom_qg_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	psy_cfg.drv_data = chip;
++	mutex_init(&chip->reg_lock);
+ 	mutex_init(&chip->soc_lock);
+ 	chip->soc_centi = -1;
+ 	chip->reported_soc = -1;
+ 	chip->smoothed_soc = -1;
++	chip->charge_status = POWER_SUPPLY_STATUS_UNKNOWN;
++	chip->last_notified_soc = -1;
++	chip->last_notified_status = -1;
+ 	chip->last_step_jiffies = jiffies;
+ 	chip->was_plugged = qcom_qg_is_cable_plugged(chip);
+ 	chip->psy_desc = batt_psy_desc;
+@@ -1297,6 +1462,9 @@ static int qcom_qg_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, chip);
+ 
++	if (chip->joyeuse)
++		qcom_qg_update_soc(chip);
++
+ 	INIT_DELAYED_WORK(&chip->refresh_work, qcom_qg_refresh_work);
+ 	schedule_delayed_work(&chip->refresh_work,
+ 		msecs_to_jiffies(chip->joyeuse ? QG_REFRESH_MS : 1000));
+@@ -1348,10 +1516,35 @@ static const struct of_device_id qcom_qg_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, qcom_qg_of_match);
+ 
++static int qcom_qg_suspend(struct device *dev)
++{
++	struct qcom_qg_chip *chip = dev_get_drvdata(dev);
++	unsigned int status2;
++
++	if (chip && chip->joyeuse) {
++		chip->was_plugged = qcom_qg_is_cable_plugged(chip);
++		if (!regmap_read(chip->regmap, chip->base + QG_STATUS2_REG, &status2))
++			regmap_write(chip->regmap, chip->base + QG_STATUS2_REG, 0);
++	}
++	return 0;
++}
++
++static int qcom_qg_resume(struct device *dev)
++{
++	struct qcom_qg_chip *chip = dev_get_drvdata(dev);
++
++	if (chip && chip->joyeuse)
++		mod_delayed_work(system_wq, &chip->refresh_work, 0);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(qcom_qg_pm_ops, qcom_qg_suspend, qcom_qg_resume);
++
+ static struct platform_driver qcom_qg_driver = {
+ 	.driver = {
+ 		.name = "qcom,qcom_qg",
+ 		.of_match_table = qcom_qg_of_match,
++		.pm = pm_sleep_ptr(&qcom_qg_pm_ops),
+ 	},
+ 	.probe = qcom_qg_probe,
+ 	.remove = qcom_qg_remove,

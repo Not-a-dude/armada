@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Not-a-dude <honkhonkovic842@gmail.com>
+Date: Mon, 21 Dec 2026 15:25:00 +0700
+Subject: [PATCH] power: supply: qpnp-smb5: disable charge pump and notify on bypass/charge-limit
+
+Vote CHG_DISABLE_VOTER on CP_DISABLE whenever chg_disable changes so both
+manual bypass charging (BYPASS_VOTER) and SteamOS Battery Charge Limit
+(CHARGE_LIMIT_VOTER) immediately stop the SMB1396 charge pump. Notify
+batt_psy on vote changes and re-evaluate the charge limit on USB plugin.
+
+Signed-off-by: Not-a-dude <honkhonkovic842@gmail.com>
+---
+diff --git a/drivers/power/supply/qcom-joyeuse/smb5-lib.h b/drivers/power/supply/qcom-joyeuse/smb5-lib.h
+index 7f8564dc..fc87b106 100644
+--- a/drivers/power/supply/qcom-joyeuse/smb5-lib.h
++++ b/drivers/power/supply/qcom-joyeuse/smb5-lib.h
+@@ -40,6 +40,7 @@ enum print_reason {
+ #define USER_VOTER			"USER_VOTER"
+ #define BYPASS_VOTER			"BYPASS_VOTER"
+ #define CHARGE_LIMIT_VOTER		"CHARGE_LIMIT_VOTER"
++#define CHG_DISABLE_VOTER		"CHG_DISABLE_VOTER"
+ #define PD_VOTER			"PD_VOTER"
+ #define DCP_VOTER			"DCP_VOTER"
+ #define QC_VOTER			"QC_VOTER"
+diff --git a/drivers/power/supply/qcom-joyeuse/smb5-lib.c b/drivers/power/supply/qcom-joyeuse/smb5-lib.c
+index 8be92e09..76d12e42 100644
+--- a/drivers/power/supply/qcom-joyeuse/smb5-lib.c
++++ b/drivers/power/supply/qcom-joyeuse/smb5-lib.c
+@@ -1958,6 +1958,15 @@ static int smblib_chg_disable_vote_callback(struct votable *votable, void *data,
+ 		return rc;
+ 	}
+ 
++	if (!chg->cp_disable_votable)
++		chg->cp_disable_votable = find_votable("CP_DISABLE");
++	if (chg->cp_disable_votable)
++		vote(chg->cp_disable_votable, CHG_DISABLE_VOTER,
++		     !!chg_disable, 0);
++
++	if (chg->batt_psy)
++		power_supply_changed(chg->batt_psy);
++
+ 	return 0;
+ }
+ 
+@@ -6194,6 +6203,8 @@ static void smblib_usb_plugin_locked(struct smb_charger *chg)
+ 		if (chg->six_pin_step_charge_enable)
+ 			smblib_get_start_vbat_before_step_charge(chg);
+ 
++		smblib_update_charge_limit(chg);
++
+ 		/* Schedule work to enable parallel charger */
+ 		vote(chg->awake_votable, PL_DELAY_VOTER, true, 0);
+ 		schedule_delayed_work(&chg->pl_enable_work,
+diff --git a/drivers/power/supply/qcom-joyeuse/qpnp-smb5.c b/drivers/power/supply/qcom-joyeuse/qpnp-smb5.c
+index f80edda0..8b973571 100644
+--- a/drivers/power/supply/qcom-joyeuse/qpnp-smb5.c
++++ b/drivers/power/supply/qcom-joyeuse/qpnp-smb5.c
+@@ -2229,12 +2229,16 @@ static int smb5_batt_set_prop(struct power_supply *psy,
+ 		rc = vote(chg->chg_disable_votable, BYPASS_VOTER,
+ 			  val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE,
+ 			  0);
++		if (!rc && chg->batt_psy)
++			power_supply_changed(chg->batt_psy);
+ 		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+ 		if (val->intval < 0 || val->intval > 100)
+ 			return -EINVAL;
+ 		chg->charge_control_end_threshold = val->intval ? val->intval : 100;
+ 		smblib_update_charge_limit(chg);
++		if (chg->batt_psy)
++			power_supply_changed(chg->batt_psy);
+ 		break;
+ 	case POWER_SUPPLY_PROP_SET_SHIP_MODE:
+ 		/* Not in ship mode as long as the device is active */

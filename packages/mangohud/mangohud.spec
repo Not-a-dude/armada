@@ -30,7 +30,8 @@ Patch7:         0007-gpu_fdinfo-skip-unreadable-fdinfo.patch
 Patch8:         0008-mangoapp-show-active-upscaler.patch
 Patch9:         0009-mangoapp-throttle-overlay-to-one-render-per-game-frame.patch
 Patch10:        0010-msm-report-gpu-memory.patch
-Patch11:        0011-gpu-fdinfo-read-mainline-msm-load.patch
+Patch11:        0011-mangoapp-fit-the-overlay-window-around-the-HUD.patch
+Patch12:        0012-gpu-fdinfo-read-mainline-msm-load.patch
 
 BuildRequires:  vulkan-headers
 BuildRequires:  appstream
