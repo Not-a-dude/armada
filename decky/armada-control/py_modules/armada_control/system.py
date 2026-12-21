@@ -10,6 +10,7 @@ from .proc import clean_env
 
 OS_VERSION_PATH = Path("/usr/lib/armada/version")
 MEM_SLEEP_PATH = Path("/sys/power/mem_sleep")
+ZRAM_COMP_PATH = Path("/sys/block/zram0/comp_algorithm")
 SLEEP_DEBUG_COMMAND = Path("/usr/bin/armada-sleep-debug")
 SLEEP_DEBUG_MODULE = Path("/usr/lib/armada/armada_sleep_debug.py")
 SLEEP_LOG_HOOK_SOURCE = Path(__file__).with_name("sleep_debug_hook.sh")
@@ -240,6 +241,27 @@ def sleep_modes():
 
 def set_sleep_mode(value):
     return str(call("set_sleep_mode", value=str(value)).get("value"))
+
+
+def zram_algorithms():
+    words = read_text(ZRAM_COMP_PATH).split()
+    return [{"data": word.strip("[]"), "label": word.strip("[]")} for word in words]
+
+
+def zram_algorithm():
+    for word in read_text(ZRAM_COMP_PATH).split():
+        if word.startswith("[") and word.endswith("]"):
+            return word[1:-1]
+    return ""
+
+
+def set_zram_algorithm(value):
+    result = call("set_zram_algorithm", value=str(value))
+    return {
+        "value": str(result.get("value", "")),
+        "applied": bool(result.get("applied", True)),
+        "pending": bool(result.get("pending", False)),
+    }
 
 
 def sleep_log_dropin():

@@ -7,6 +7,7 @@ export const deviceConfigFields = ["panelCalibrationSupported", "chargingFanSupp
 export const experimentalConfigFields = [
   "bottomScreenSupported", "bottomScreenEnabled", "bottomScreenBrightnessSupported", "bottomScreenActive", "bottomScreenBrightness",
   "swipeGesturesEnabled", "mtpEnabled", "desktopMode", "desktopModes", "sleepMode", "sleepModes",
+  "zramAlgorithm", "zramAlgorithms",
 ] as const;
 export const aboutConfigFields = ["osVersion", "ablVersion", "sshEnabled"] as const;
 

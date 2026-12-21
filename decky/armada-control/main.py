@@ -52,6 +52,7 @@ from armada_control.system import (
     set_sleep_logs_enabled,
     set_ssh_enabled,
     set_swipe_gestures_enabled,
+    set_zram_algorithm,
 )
 from armada_control.tweaks import load_compat_applied, patch_tweaks, save_compat_applied, save_tweaks
 from armada_control.fan_curves import get_state as get_fans_state, save_all as save_fan_curves, save_charging_pwm
@@ -170,6 +171,9 @@ class Plugin:
 
     async def set_sleep_mode(self, value):
         return await asyncio.to_thread(set_sleep_mode, value)
+
+    async def set_zram_algorithm(self, value):
+        return await asyncio.to_thread(set_zram_algorithm, value)
 
     async def get_sleep_logs_enabled(self):
         return await asyncio.to_thread(get_sleep_logs_enabled)

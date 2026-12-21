@@ -20,6 +20,8 @@ from .system import (
     sleep_modes,
     ssh_enabled,
     swipe_gestures_enabled,
+    zram_algorithm,
+    zram_algorithms,
 )
 from .tweaks import (
     auto_hdr_supported,
@@ -114,6 +116,8 @@ def build_experimental_config(env=None):
         "desktopModes": desktop_modes(),
         "sleepMode": env.get("ARMADA_SUSPEND_MODE", "s2idle"),
         "sleepModes": sleep_modes(),
+        "zramAlgorithm": zram_algorithm(),
+        "zramAlgorithms": zram_algorithms(),
     }
 
 

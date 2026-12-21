@@ -48,6 +48,8 @@ export const getBottomScreenActive = () => call<[], boolean>("get_bottom_screen_
 export const setCompanionLocked = (locked: boolean) => call<[boolean], boolean>("set_companion_locked", locked);
 export const setDesktopMode = (value: string) => call<[string], string>("set_desktop_mode", value);
 export const setSleepMode = (value: string) => call<[string], string>("set_sleep_mode", value);
+export const setZramAlgorithm = (value: string) =>
+  call<[string], { value: string; applied: boolean; pending: boolean }>("set_zram_algorithm", value);
 export const getSleepLogsStatus = () => call<[], SleepLogsStatus>("get_sleep_logs_status");
 export const setSleepLogsEnabled = (enabled: boolean) => call<[boolean], boolean>("set_sleep_logs_enabled", enabled);
 export const reapplyPerf = () => call<[], { pids?: number }>("reapply_perf");

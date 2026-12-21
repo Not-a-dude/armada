@@ -229,6 +229,8 @@ export interface ExperimentalConfig {
   desktopModes: DropdownChoice[];
   sleepMode: string;
   sleepModes: DropdownChoice[];
+  zramAlgorithm: string;
+  zramAlgorithms: DropdownChoice[];
 }
 
 export interface ControllerConfig {

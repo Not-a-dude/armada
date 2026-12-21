@@ -2,7 +2,7 @@ import { toaster } from "@decky/api";
 import { PanelSection } from "@decky/ui";
 import { useEffect, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
-import { getConfig, getDeviceConfig, setSleepMode as applySleepMode, setChargingFanPwm as applyChargingFanPwm, setBypassCharging as applyBypassCharging } from "../backend";
+import { getConfig, getDeviceConfig, setSleepMode as applySleepMode, setZramAlgorithm as applyZramAlgorithm, setChargingFanPwm as applyChargingFanPwm, setBypassCharging as applyBypassCharging } from "../backend";
 import { ConfigSection } from "../components/ConfigSection";
 import type { ConfigSectionState } from "../hooks/useConfigSection";
 import { hasDeviceConfig, hasExperimentalConfig } from "../lib/configSections";
@@ -16,6 +16,16 @@ import { percentToPwm, pwmToPercent } from "../lib/fanCurve";
 import type { Config } from "../types";
 
 const saveSleepMode = createConfigMutation("sleepMode", applySleepMode, { read: getConfig });
+const saveZramAlgorithm = createConfigMutation("zramAlgorithm", async (value) => {
+  const result = await applyZramAlgorithm(value);
+  if (result.pending) {
+    toaster.toast({
+      title: t("settings.zramAlgorithm"),
+      body: t("settings.zramAlgorithmPending"),
+    });
+  }
+  return result.value;
+}, { read: getConfig });
 const saveBypassCharging = createConfigMutation("bypassCharging", applyBypassCharging, { read: getDeviceConfig });
 
 export function System({ config, setConfig, deviceState }: {
@@ -103,6 +113,15 @@ export function System({ config, setConfig, deviceState }: {
         value={config.sleepMode}
         options={config.sleepModes.map(option => ({ ...option, label: translateLabel(option.label) }))}
         onChange={value => saveSleepMode(config, setConfig, value, error => toaster.toast({ title: t("settings.sleepModeError"), body: String(error) }))}
+      />
+    </PanelSection>}
+    {hasExperimentalConfig(config) && config.zramAlgorithms.length > 0 && <PanelSection title={t("settings.zramAlgorithm")}>
+      <SectionDescription>{t("settings.zramAlgorithmDescription")}</SectionDescription>
+      <SelectEdit
+        bottomSeparator="none"
+        value={config.zramAlgorithm}
+        options={config.zramAlgorithms}
+        onChange={value => saveZramAlgorithm(config, setConfig, value, error => toaster.toast({ title: t("settings.zramAlgorithmError"), body: String(error) }))}
       />
     </PanelSection>}
     <PanelSection title={t("settings.downloads")}>

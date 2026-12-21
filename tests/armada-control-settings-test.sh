@@ -208,6 +208,72 @@ except RuntimeError:
     pass
 else:
     raise AssertionError("unavailable s2idle sleep setting was accepted")
+
+control.ZRAM_SYSFS = work / "zram0"
+control.ZRAM_SYSFS.mkdir(parents=True)
+control.ZRAM_DEV = work / "dev-zram0"
+control.ZRAM_DROPIN = work / "zram-dropin.conf"
+control.MEMINFO_PATH = work / "meminfo"
+control.SWAPS_PATH = work / "swaps"
+(control.ZRAM_SYSFS / "comp_algorithm").write_text("lzo lz4 [zstd]\n")
+(control.ZRAM_SYSFS / "disksize").write_text("4294967296\n")
+(control.ZRAM_SYSFS / "mem_limit").write_text("")
+(control.ZRAM_SYSFS / "mm_stat").write_text("536870912 100 100 2147483648 100 0 0 0 0\n")
+(control.ZRAM_SYSFS / "reset").write_text("0\n")
+control.MEMINFO_PATH.write_text("MemTotal: 8388608 kB\nMemAvailable: 2097152 kB\n")
+control.SWAPS_PATH.write_text(f"Filename\tType\tSize\tUsed\tPriority\n{control.ZRAM_DEV}\tpartition\t4194300\t524288\t100\n")
+
+assert control.action_get_zram_algorithm({}) == {
+    "value": "zstd",
+    "algorithms": ["lzo", "lz4", "zstd"],
+}
+
+zram_cmds = []
+orig_run = control.run
+
+
+def fake_zram_run(args, timeout=30):
+    zram_cmds.append(list(args))
+
+
+control.run = fake_zram_run
+assert control.action_set_zram_algorithm({"value": "lz4"}) == {
+    "value": "lz4",
+    "applied": True,
+    "pending": False,
+}
+assert zram_cmds == [
+    ["/usr/bin/swapoff", str(control.ZRAM_DEV)],
+    ["/usr/bin/mkswap", str(control.ZRAM_DEV)],
+    ["/usr/bin/swapon", "-p", "100", str(control.ZRAM_DEV)],
+]
+assert (control.ZRAM_SYSFS / "reset").read_text() == "1\n"
+assert (control.ZRAM_SYSFS / "comp_algorithm").read_text() == "lz4\n"
+assert (control.ZRAM_SYSFS / "disksize").read_text() == "4294967296\n"
+assert (control.ZRAM_SYSFS / "mem_limit").read_text() == "2147483648\n"
+assert control.ZRAM_DROPIN.read_text() == "[zram0]\ncompression-algorithm = lz4\n"
+
+# Insufficient memory defers recreation and persists the drop-in.
+(control.ZRAM_SYSFS / "comp_algorithm").write_text("lzo [lz4] zstd\n")
+control.MEMINFO_PATH.write_text("MemTotal: 8388608 kB\nMemAvailable: 262144 kB\n")
+zram_cmds.clear()
+assert control.action_set_zram_algorithm({"value": "zstd"}) == {
+    "value": "lz4",
+    "applied": False,
+    "pending": True,
+}
+assert zram_cmds == []
+assert control.ZRAM_DROPIN.read_text() == "[zram0]\ncompression-algorithm = zstd\n"
+
+# Unsupported algorithm is rejected.
+try:
+    control.action_set_zram_algorithm({"value": "brotli"})
+except RuntimeError:
+    pass
+else:
+    raise AssertionError("unsupported zram algorithm was accepted")
+
+control.run = orig_run
 PYEOF
 
 grep -Fq 'After=armada-device-quirks.service inputplumber.service armada-powerd.service' \

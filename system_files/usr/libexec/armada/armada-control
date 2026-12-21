@@ -38,6 +38,13 @@ SLEEP_CONFIG = Path("/etc/armada/sleep.conf")
 SUSPEND_MODE_KEY = "suspend_mode"
 NM_IGNORE_SLEEP = Path("/etc/NetworkManager/ignore-sleep")
 MEM_SLEEP_PATH = Path("/sys/power/mem_sleep")
+ZRAM_SYSFS = Path("/sys/block/zram0")
+ZRAM_DEV = Path("/dev/zram0")
+ZRAM_DROPIN = Path("/etc/systemd/zram-generator.conf.d/10-armada-comp.conf")
+MEMINFO_PATH = Path("/proc/meminfo")
+SWAPS_PATH = Path("/proc/swaps")
+ZRAM_SWAP_PRIORITY = "100"
+ZRAM_SAFETY_HEADROOM = 128 * 1024 * 1024
 STEAMOSCTL = "/usr/bin/steamosctl"
 STEAMOS_MANAGER_STATE = Path("/var/home/armada/.config/steamos-manager/state.toml")
 DESKTOP_SESSION_FOR_MODE = {
@@ -471,6 +478,117 @@ def action_set_sleep_mode(request):
     write_sleep_config(value)
     set_networkmanager_sleep_allowed(value != "fake")
     return {"value": value}
+
+
+def zram_available_algorithms():
+    try:
+        words = (ZRAM_SYSFS / "comp_algorithm").read_text(encoding="utf-8", errors="replace").split()
+    except OSError:
+        return []
+    return [word.strip("[]") for word in words]
+
+
+def zram_current_algorithm():
+    try:
+        words = (ZRAM_SYSFS / "comp_algorithm").read_text(encoding="utf-8", errors="replace").split()
+    except OSError:
+        return ""
+    for word in words:
+        if word.startswith("[") and word.endswith("]"):
+            return word[1:-1]
+    return ""
+
+
+def zram_mm_stat():
+    try:
+        parts = (ZRAM_SYSFS / "mm_stat").read_text(encoding="utf-8", errors="replace").split()
+        return [int(part) for part in parts]
+    except (OSError, ValueError):
+        return []
+
+
+def mem_available_bytes():
+    try:
+        for line in MEMINFO_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def zram_swap_active():
+    try:
+        dev = str(ZRAM_DEV)
+        for line in SWAPS_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
+            if line.split()[0] == dev:
+                return True
+    except (OSError, IndexError):
+        pass
+    return False
+
+
+def write_zram_dropin(algorithm):
+    atomic_write(ZRAM_DROPIN, f"[zram0]\ncompression-algorithm = {algorithm}\n")
+
+
+def setup_zram(algorithm, disksize, mem_limit):
+    (ZRAM_SYSFS / "reset").write_text("1\n", encoding="utf-8")
+    (ZRAM_SYSFS / "comp_algorithm").write_text(f"{algorithm}\n", encoding="utf-8")
+    if disksize > 0:
+        (ZRAM_SYSFS / "disksize").write_text(f"{disksize}\n", encoding="utf-8")
+    if mem_limit > 0:
+        (ZRAM_SYSFS / "mem_limit").write_text(f"{mem_limit}\n", encoding="utf-8")
+    run(["/usr/bin/mkswap", str(ZRAM_DEV)], timeout=30)
+    run(["/usr/bin/swapon", "-p", ZRAM_SWAP_PRIORITY, str(ZRAM_DEV)], timeout=30)
+
+
+def action_get_zram_algorithm(request):
+    return {
+        "value": zram_current_algorithm(),
+        "algorithms": zram_available_algorithms(),
+    }
+
+
+def zram_disksize():
+    try:
+        return int((ZRAM_SYSFS / "disksize").read_text(encoding="utf-8", errors="replace").strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def action_set_zram_algorithm(request):
+    value = str(request.get("value", "")).strip()
+    available = zram_available_algorithms()
+    if not available or value not in available:
+        raise RuntimeError("zram compression algorithm is not supported on this device")
+
+    current = zram_current_algorithm()
+    write_zram_dropin(value)
+    if value == current:
+        return {"value": current, "applied": True, "pending": False}
+
+    disksize = zram_disksize()
+    mm_stat = zram_mm_stat()
+    orig_data_size = mm_stat[0] if len(mm_stat) > 0 else 0
+    mem_limit = mm_stat[3] if len(mm_stat) > 3 else 0
+    active = zram_swap_active()
+
+    if active and orig_data_size > 0 and mem_available_bytes() < orig_data_size + ZRAM_SAFETY_HEADROOM:
+        return {"value": current, "applied": False, "pending": True}
+
+    if active:
+        run(["/usr/bin/swapoff", str(ZRAM_DEV)], timeout=60)
+    try:
+        setup_zram(value, disksize, mem_limit)
+    except Exception:
+        if current:
+            try:
+                setup_zram(current, disksize, mem_limit)
+            except Exception:
+                pass
+        raise
+    return {"value": value, "applied": True, "pending": False}
 
 
 def action_get_swipe_gestures_enabled(request):
@@ -1081,6 +1199,8 @@ ACTIONS = {
     "get_desktop_mode": action_get_desktop_mode,
     "set_desktop_mode": action_set_desktop_mode,
     "set_sleep_mode": action_set_sleep_mode,
+    "get_zram_algorithm": action_get_zram_algorithm,
+    "set_zram_algorithm": action_set_zram_algorithm,
     "set_bypass_charging": action_set_bypass_charging,
     "write_config": action_write_config,
     "reapply_perf": action_reapply_perf,
