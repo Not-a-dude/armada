@@ -1,0 +1,13 @@
+[Unit]
+Description=Restore and save wall clock via RTC offset
+After=local-fs.target
+Before=time-set.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/armada/armada-rtc-offset restore
+ExecStop=/usr/libexec/armada/armada-rtc-offset save
+
+[Install]
+WantedBy=multi-user.target

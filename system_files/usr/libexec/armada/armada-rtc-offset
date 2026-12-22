@@ -1,0 +1,153 @@
+#!/usr/bin/python3 -I
+"""Persist wall-clock time as an offset from a raw monotonic RTC counter.
+
+Qualcomm PMIC RTCs (rtc-pm8xxx) count from 0 without allowing writes from
+Linux when dual-booting Android. Keeping the offset matches Android's
+time_daemon/timekeep scheme without modifying the hardware RTC.
+"""
+import ctypes
+import os
+import sys
+import tempfile
+import time
+
+RTC_EPOCH_PATH = os.environ.get("ARMADA_RTC_PATH", "/sys/class/rtc/rtc0/since_epoch")
+STATE_PATH = os.environ.get("ARMADA_RTC_OFFSET_FILE", "/var/lib/armada/rtc-offset")
+MIN_VALID_EPOCH = 1735689600  # 2025-01-01T00:00:00Z
+STA_UNSYNC = 0x40
+MAX_SKIP_DRIFT_SECONDS = 2
+
+
+class _Timex(ctypes.Structure):
+    _fields_ = [
+        ("modes", ctypes.c_uint),
+        ("offset", ctypes.c_long),
+        ("freq", ctypes.c_long),
+        ("maxerror", ctypes.c_long),
+        ("esterror", ctypes.c_long),
+        ("status", ctypes.c_int),
+        ("constant", ctypes.c_long),
+        ("precision", ctypes.c_long),
+        ("tolerance", ctypes.c_long),
+        ("time_sec", ctypes.c_long),
+        ("time_usec", ctypes.c_long),
+        ("tick", ctypes.c_long),
+        ("ppsfreq", ctypes.c_long),
+        ("jitter", ctypes.c_long),
+        ("shift", ctypes.c_int),
+        ("stabil", ctypes.c_long),
+        ("jitcnt", ctypes.c_long),
+        ("calcnt", ctypes.c_long),
+        ("errcnt", ctypes.c_long),
+        ("stbcnt", ctypes.c_long),
+        ("tai", ctypes.c_int),
+        ("pad", ctypes.c_int * 11),
+    ]
+
+
+def log(msg):
+    print(f"armada-rtc-offset: {msg}", file=sys.stderr, flush=True)
+
+
+def read_rtc_seconds(path=RTC_EPOCH_PATH):
+    try:
+        with open(path, "r", encoding="ascii") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def read_offset(path=STATE_PATH):
+    try:
+        with open(path, "r", encoding="ascii") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def write_offset(offset, path=STATE_PATH):
+    parent = os.path.dirname(path) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".rtc-offset.", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(f"{offset}\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def is_clock_synchronized():
+    tx = _Timex()
+    try:
+        ret = ctypes.CDLL("libc.so.6").adjtimex(ctypes.byref(tx))
+    except OSError:
+        return False
+    return ret >= 0 and (tx.status & STA_UNSYNC) == 0
+
+
+def restore(
+    rtc_path=RTC_EPOCH_PATH,
+    state_path=STATE_PATH,
+    now_fn=time.time,
+    settime_fn=None,
+):
+    rtc = read_rtc_seconds(rtc_path)
+    if rtc is None or rtc >= MIN_VALID_EPOCH:
+        return False
+    offset = read_offset(state_path)
+    if offset is None:
+        return False
+    target = rtc + offset
+    if target < MIN_VALID_EPOCH or target <= now_fn():
+        return False
+    if settime_fn is None:
+        time.clock_settime(time.CLOCK_REALTIME, float(target))
+    else:
+        settime_fn(float(target))
+    log(f"restored clock to {target} (rtc={rtc}, offset={offset})")
+    return True
+
+
+def save(
+    rtc_path=RTC_EPOCH_PATH,
+    state_path=STATE_PATH,
+    now_fn=time.time,
+    synced_fn=is_clock_synchronized,
+):
+    rtc = read_rtc_seconds(rtc_path)
+    if rtc is None or rtc >= MIN_VALID_EPOCH:
+        return False
+    wall = now_fn()
+    if wall < MIN_VALID_EPOCH or not synced_fn():
+        return False
+    offset = round(wall - rtc)
+    prev = read_offset(state_path)
+    if prev is not None and abs(offset - prev) <= MAX_SKIP_DRIFT_SECONDS:
+        return False
+    write_offset(offset, state_path)
+    log(f"saved offset {offset} (wall={round(wall)}, rtc={rtc})")
+    return True
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) != 1 or args[0] not in ("restore", "save"):
+        print("usage: armada-rtc-offset {restore|save}", file=sys.stderr)
+        return 2
+    if args[0] == "restore":
+        restore()
+    else:
+        save()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
