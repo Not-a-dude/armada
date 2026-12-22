@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Not-a-dude <honkhonkovic842@gmail.com>
+Date: Tue, 22 Dec 2026 17:32:00 +0700
+Subject: [PATCH] mountmgr: Filter UDisks2 PropertiesChanged signals by sender
+ and path
+
+The UDisks2 PropertiesChanged match rule in run_dbus_loop() had no
+sender or path filter, so winedevice.exe received every
+PropertiesChanged signal on the system bus (UPower, systemd, etc.) and
+called UDisks2 GetManagedObjects on each one. On devices with many
+internal partitions this saturates udisksd and dbus-broker during
+gameplay.
+---
+ dlls/mountmgr.sys/dbus.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/mountmgr.sys/dbus.c b/dlls/mountmgr.sys/dbus.c
+index 0000000000..0000000000 100644
+--- a/dlls/mountmgr.sys/dbus.c
++++ b/dlls/mountmgr.sys/dbus.c
+@@ -544,7 +544,9 @@ void run_dbus_loop(void)
+                                                    "interface='org.freedesktop.DBus.ObjectManager',"
+                                                    "path='/org/freedesktop/UDisks2'";
+     static const char udisks2_match_properties[] = "type='signal',"
+-                                                   "interface='org.freedesktop.DBus.Properties'";
++                                                   "interface='org.freedesktop.DBus.Properties',"
++                                                   "sender='org.freedesktop.UDisks2',"
++                                                   "path_namespace='/org/freedesktop/UDisks2'";
+ 
+ 
+     DBusError error;
+-- 
+2.47.0
