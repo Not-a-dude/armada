@@ -17,7 +17,7 @@ the same size while >= 720p gets a full aligned NV12 frame size.
  1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/media/platform/qcom/venus/helpers.c b/drivers/media/platform/qcom/venus/helpers.c
-index 0000000000..0000000000 100644
+index 59eee3dd9e06..111111111111 100644
 --- a/drivers/media/platform/qcom/venus/helpers.c
 +++ b/drivers/media/platform/qcom/venus/helpers.c
 @@ -1106,9 +1106,9 @@ u32 venus_helper_get_framesz(u32 v4l2_fmt, u32 width, u32 height)
