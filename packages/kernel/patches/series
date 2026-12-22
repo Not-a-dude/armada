@@ -450,3 +450,4 @@ v2_20260420_neil_armstrong_arm64_qcom_sm8650_misc_enhancements.patch
 1336-drm-msm-gpu-devfreq-proportional-governor-and-early-deadline.patch
 1338-power-supply-qcom-qg-fix-charging-soc-sleep-and-reboot.patch
 1339-usb-typec-tcpm-improve-joyeuse-auto-pps.patch
+1340-media-qcom-venus-use-full-NV12-size-for-compressed-buffers.patch

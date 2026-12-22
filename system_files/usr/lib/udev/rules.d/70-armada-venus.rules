@@ -1,2 +1,2 @@
-# Steam WebHelper probes this path for a stateful V4L2 decoder.
-SUBSYSTEM=="video4linux", KERNEL=="video[0-9]*", ATTR{name}=="qcom-venus-decoder", SYMLINK+="video-dec0"
+# Expose only the Venus encoder; video-dec0 stalls CEF startup movies on CPU NV12 copies.
+SUBSYSTEM=="video4linux", KERNEL=="video[0-9]*", ATTR{name}=="qcom-venus-encoder", SYMLINK+="video-enc0"
