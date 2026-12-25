@@ -44,7 +44,7 @@ export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-builder}"
 if command -v ccache >/dev/null 2>&1; then
     # Never shrink an existing cache; only raise/keep the configured limit.
     ccache --max-size="${CCACHE_MAXSIZE:-60G}" >/dev/null 2>&1 || true
-    MAKE_ARGS+=(CC="ccache clang" HOSTCC="ccache clang")
+    MAKE_ARGS+=(CC="ccache clang")
 fi
 
 # ---------- 1. Fetch upstream source ----------
@@ -196,7 +196,7 @@ if [ -f "${KCONFIG_OVERRIDES}" ]; then
     export LLVM=1
     [ "${HOST_ARCH}" = "aarch64" ] || export CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
     if command -v ccache >/dev/null 2>&1; then
-        export CC="ccache clang" HOSTCC="ccache clang"
+        export CC="ccache clang"
     fi
     frag=$(mktemp); merge_log=$(mktemp)
     # kconfig's conf can't parse trailing inline comments; strip them off assignments
