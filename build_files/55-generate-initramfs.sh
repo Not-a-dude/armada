@@ -30,6 +30,7 @@ miatoll_firmware=(
     /usr/lib/firmware/novatek_ts_tianma_fw.bin
 )
 
+# The omitted modules load the ADSP driver early and add 40 MB of laptop firmware.
 dracut \
     --force \
     --no-hostonly \
@@ -39,6 +40,7 @@ dracut \
     --add armada-splash \
     --add armada-ostree-fallback \
     --add armada-diag \
+    --omit "qcom-adsp devicetree-firmware" \
     --install "${early_firmware[*]} ${miatoll_firmware[*]}" \
     "${IMG}" "${KVER}"
 

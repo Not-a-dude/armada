@@ -121,6 +121,11 @@ case "${1:-}" in
             printf '%s\n%s\n' "$role_path" "$previous_role" > "$role_state"
             printf 'device' > "$role_path"
         fi
+        # initramfs armada-diag binds ecm.usb0 to the same UDC; armada-mtp provides ecm.usb0 too.
+        diag_udc=/sys/kernel/config/usb_gadget/armada-diag/UDC
+        if [[ -e "$diag_udc" && "$(<"$diag_udc")" == "$udc_name" ]]; then
+            printf '\n' > "$diag_udc" || :
+        fi
         printf '%s' "$udc_name" > "$gadget/UDC"
         ;;
     unbind)
