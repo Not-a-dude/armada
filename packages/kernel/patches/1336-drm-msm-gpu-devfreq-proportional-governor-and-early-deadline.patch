@@ -893,7 +893,7 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
  
  	/*
  	 * Hold devfreq lock to synchronize with get_dev_status()/
-@@ -352,13 +656,27 @@
+@@ -352,12 +656,27 @@
  	 */
  	mutex_lock(&df->devfreq->lock);
  
@@ -903,7 +903,6 @@ diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu
 -		msm_devfreq_target(&gpu->pdev->dev, &target_freq, 0);
 +		opp = devfreq_recommended_opp(&gpu->pdev->dev, &min_freq, 0);
  
--	df->idle_time = ktime_get();
 -	df->idle_freq = idle_freq;
 +	spin_lock_irqsave(&df->stat_lock, irq_flags);
 +	df->idle_start_ktime = ktime_get();

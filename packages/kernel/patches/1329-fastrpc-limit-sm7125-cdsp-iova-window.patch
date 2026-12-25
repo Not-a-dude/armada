@@ -27,15 +27,16 @@ diff --git a/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml b/Document
 diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
 --- a/drivers/misc/fastrpc.c
 +++ b/drivers/misc/fastrpc.c
-@@ -263,6 +263,7 @@ struct fastrpc_soc_data {
+@@ -307,6 +307,7 @@
  	u32 sid_pos;
  	u32 dma_addr_bits_cdsp;
  	u32 dma_addr_bits_default;
 +	u32 dma_iova_limit_cdsp;
+ 	bool poll_mode_supported;
  };
  
- struct fastrpc_channel_ctx {
-@@ -2340,4 +2341,8 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
+@@ -2510,6 +2511,10 @@
+ 
  	if (cctx->domain_id == CDSP_DOMAIN_ID)
  		dma_bits = cctx->soc_data->dma_addr_bits_cdsp;
 +	if (cctx->domain_id == CDSP_DOMAIN_ID &&
@@ -43,27 +44,27 @@ diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
 +		dev->bus_dma_limit = min_not_zero(dev->bus_dma_limit,
 +					(u64)cctx->soc_data->dma_iova_limit_cdsp);
  
- 	if (of_property_read_u32(dev->of_node, "reg", &sess->sid))
-@@ -2450,6 +2455,13 @@ static const struct fastrpc_soc_data default_soc_data = {
+ 	if (sessions > 0) {
+ 		struct fastrpc_session_ctx *dup_sess;
+@@ -2620,6 +2625,13 @@
+ 	.sid_pos = 32,
+ 	.dma_addr_bits_cdsp = 32,
  	.dma_addr_bits_default = 32,
- };
- 
++};
++
 +static const struct fastrpc_soc_data sm7125_soc_data = {
 +	.sid_pos = 32,
 +	.dma_addr_bits_cdsp = 32,
 +	.dma_addr_bits_default = 32,
 +	.dma_iova_limit_cdsp = 0xf7ffffff,
-+};
-+
- static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
- {
- 	struct device *rdev = &rpdev->dev;
-@@ -2665,5 +2677,6 @@ static int fastrpc_rpmsg_callback(struct rpmsg_device *rpdev,
+ };
+ 
+ /*
+@@ -2948,6 +2960,7 @@
+ 
  static const struct of_device_id fastrpc_rpmsg_of_match[] = {
  	{ .compatible = "qcom,kaanapali-fastrpc", .data = &kaanapali_soc_data },
 +	{ .compatible = "qcom,sm7125-fastrpc", .data = &sm7125_soc_data },
  	{ .compatible = "qcom,fastrpc", .data = &default_soc_data },
- 	{ },
+ 	{ }
  };
--- 
-2.52.0

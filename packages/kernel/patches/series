@@ -366,7 +366,7 @@
 1304-drm-panel-huaxing-ft8756.patch
 1305-input-touchscreen-ft8756.patch
 1306-efi-libstub-verbose-debug.patch
-1307-firmware-qcom-tzmem-disable-SHM-bridge-for-SM7125.patch
+# 1307 is upstream in Linux 7.4.
 
 1308-clk-qcom-dispcc-sc7180-enable-parent-for-pclk0.patch
 1309-regulator-pm8150l-lcdb-add-pm6150l-lcdb-compatible.patch

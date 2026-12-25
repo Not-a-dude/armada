@@ -13,25 +13,28 @@ initialization so the release request is sent only for a live DSP process.
 diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
 --- a/drivers/misc/fastrpc.c
 +++ b/drivers/misc/fastrpc.c
-@@ -306,6 +306,7 @@ struct fastrpc_user {
+@@ -360,6 +360,7 @@ struct fastrpc_user {
  	int client_id;
  	int pd;
  	bool is_secure_dev;
 +	bool initialized;
+ 	/* Flags poll mode state */
+ 	bool poll_mode;
  	/* Lock for lists */
- 	spinlock_t lock;
- 	/* lock for allocations */
-@@ -1703,7 +1704,8 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
+@@ -1840,9 +1841,10 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
+ 	struct fastrpc_user *fl = (struct fastrpc_user *)file->private_data;
+ 	struct fastrpc_channel_ctx *cctx = fl->cctx;
  	struct fastrpc_invoke_ctx *ctx, *n;
- 	unsigned long flags;
+-	int release_err;
++	int release_err = 0;
  
--	fastrpc_release_current_dsp_process(fl);
+-	release_err = fastrpc_release_current_dsp_process(fl);
 +	if (fl->initialized)
-+		fastrpc_release_current_dsp_process(fl);
++		release_err = fastrpc_release_current_dsp_process(fl);
  
- 	spin_lock_irqsave(&cctx->lock, flags);
- 	list_del(&fl->user);
-@@ -2266,13 +2268,21 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
+ 	/*
+ 	 * Drop the invoker ref unconditionally: no retry can arrive once the
+@@ -2418,13 +2420,21 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
  	case FASTRPC_IOCTL_INIT_ATTACH:
  		err = fastrpc_init_attach(fl, ROOT_PD);
 +		if (!err)

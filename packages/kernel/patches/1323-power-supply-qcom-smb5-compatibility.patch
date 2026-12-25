@@ -22,7 +22,7 @@ mainline properties. Expose the new properties through power_supply sysfs.
  };
  
  enum {
-@@ -100,6 +102,75 @@
+@@ -100,14 +102,83 @@
  	POWER_SUPPLY_SCOPE_DEVICE,
  };
  
@@ -95,6 +95,14 @@ mainline properties. Expose the new properties through power_supply sysfs.
 +	POWER_SUPPLY_QC_INOV_THERMAL_DISABLE = BIT(2),
 +};
 +
+ enum {
+ 	POWER_SUPPLY_LOAD_SWITCH_UNKNOWN = 0,
+ 	POWER_SUPPLY_LOAD_SWITCH_ON,
+ 	POWER_SUPPLY_LOAD_SWITCH_OFF,
+ 	POWER_SUPPLY_LOAD_SWITCH_STANDBY,
+ 	POWER_SUPPLY_LOAD_SWITCH_SHIP,
+ };
+ 
  enum power_supply_property {
  	/* Properties of type `int' */
  	POWER_SUPPLY_PROP_STATUS = 0,

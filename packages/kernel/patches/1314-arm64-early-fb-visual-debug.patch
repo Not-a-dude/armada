@@ -22,9 +22,9 @@ diff --git a/arch/arm64/kernel/setup.c b/arch/arm64/kernel/setup.c
 +	}
 +
 +
- 	early_ioremap_reset();
- 
  	if (acpi_disabled)
+ 		psci_dt_init();
+ 	else
 diff --git a/init/main.c b/init/main.c
 --- a/init/main.c
 +++ b/init/main.c

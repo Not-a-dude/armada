@@ -17,7 +17,7 @@ diff --git a/drivers/firmware/efi/libstub/printk.c b/drivers/firmware/efi/libstu
  
  /**
   * efi_char16_puts() - Write a UCS-2 encoded string to the console
-@@ -132,8 +132,8 @@ int efi_printk(const char *fmt, ...)
+@@ -54,8 +54,8 @@ int efi_printk(const char *fmt, ...)
  		break;
  	}
  
@@ -27,13 +27,13 @@ diff --git a/drivers/firmware/efi/libstub/printk.c b/drivers/firmware/efi/libstu
 +	(void)loglevel;
  
  	if (loglevel >= 0)
- 		efi_puts("EFI stub: ");
+ 		efi_char16_puts(L"EFI stub: ");
 diff --git a/drivers/firmware/efi/libstub/efi-stub-entry.c b/drivers/firmware/efi/libstub/efi-stub-entry.c
 --- a/drivers/firmware/efi/libstub/efi-stub-entry.c
 +++ b/drivers/firmware/efi/libstub/efi-stub-entry.c
 @@ -64,10 +64,12 @@ efi_status_t __efiapi efi_pe_entry(efi_handle_t handle,
- 	}
  
+ 	char *cmdline_ptr __free(efi_pool) = NULL;
  	status = efi_handle_cmdline(image, &cmdline_ptr);
 -	if (status != EFI_SUCCESS)
 +	if (status != EFI_SUCCESS) {
@@ -59,7 +59,7 @@ diff --git a/drivers/firmware/efi/libstub/efi-stub-entry.c b/drivers/firmware/ef
 diff --git a/drivers/firmware/efi/libstub/efi-stub.c b/drivers/firmware/efi/libstub/efi-stub.c
 --- a/drivers/firmware/efi/libstub/efi-stub.c
 +++ b/drivers/firmware/efi/libstub/efi-stub.c
-@@ -158,15 +158,26 @@ efi_status_t efi_stub_common(efi_handle_t handle,
+@@ -165,16 +165,27 @@ efi_status_t efi_stub_common(efi_handle_t handle,
  	struct sysfb_display_info *dpy;
  	efi_status_t status;
  
@@ -80,6 +80,7 @@ diff --git a/drivers/firmware/efi/libstub/efi-stub.c b/drivers/firmware/efi/libs
 +	}
  
  	efi_retrieve_eventlog();
+ 	efi_bli_set_variables(image);
  
  	/* Ask the firmware to clear memory on unclean shutdown */
 +	efi_info("efi_stub_common: loading initrd...\n");
