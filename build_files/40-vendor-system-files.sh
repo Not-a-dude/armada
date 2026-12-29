@@ -40,6 +40,11 @@ ln -sf libbz2.so.1 /usr/lib64/libbz2.so.1.0
 # Some AppImages link zlib's unversioned development soname.
 ln -sf libz.so.1 /usr/lib64/libz.so
 
+# Expose SM7125 V66 DSP shells under /usr/share/hexagon-dsp without linking V73/V75 libc++.so.1.
+install -d /usr/share/hexagon-dsp/sm7125/Xiaomi/miatoll
+ln -sfn /usr/share/qcom/sm7125/Xiaomi/miatoll/dsp /usr/share/hexagon-dsp/sm7125/Xiaomi/miatoll/dsp
+test -f /usr/share/hexagon-dsp/sm7125/Xiaomi/miatoll/dsp/cdsp/fastrpc_shell_unsigned_3
+
 # Upstream's thunk overlays miss the Arch guest's library dirs, so append them.
 python3 /usr/lib/armada/armada_fex_thunks.py /usr/share/fex-emu/ThunksDB.json
 

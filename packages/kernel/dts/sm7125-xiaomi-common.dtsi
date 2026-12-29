@@ -1096,3 +1096,4 @@
 };
 
 #include "sm7125-sde-rotator.dtsi"
+#include "sm7125-adsp-fastrpc.dtsi"

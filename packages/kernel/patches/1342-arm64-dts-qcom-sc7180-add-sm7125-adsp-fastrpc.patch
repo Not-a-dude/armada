@@ -1,0 +1,47 @@
+From: Not-a-dude <honkhonkovic842@gmail.com>
+Date: Tue, 29 Dec 2026 14:30:00 +0600
+Subject: [PATCH] arm64: dts: qcom: sc7180: mark ADSP FastRPC non-secure and coherent
+
+Downstream Atoll configures the three ADSP FastRPC context banks (SIDs
+0x1003, 0x1004 and 0x1005) as non-secure and cache-coherent behind
+apps_smmu. Mark the ADSP FastRPC domain non-secure so the driver exposes
+/dev/fastrpc-adsp for userspace SSC sensor daemons, and add dma-coherent
+to compute-cb@3 through compute-cb@5 to match apps_smmu and CDSP.
+---
+ arch/arm64/boot/dts/qcom/sc7180.dtsi | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sc7180.dtsi b/arch/arm64/boot/dts/qcom/sc7180.dtsi
+--- a/arch/arm64/boot/dts/qcom/sc7180.dtsi
++++ b/arch/arm64/boot/dts/qcom/sc7180.dtsi
+@@ -4118,6 +4118,7 @@
+ 					compatible = "qcom,fastrpc";
+ 					qcom,glink-channels = "fastrpcglink-apps-dsp";
+ 					label = "adsp";
++					qcom,non-secure-domain;
+ 					#address-cells = <1>;
+ 					#size-cells = <0>;
+ 
+@@ -4125,12 +4126,14 @@
+ 						compatible = "qcom,fastrpc-compute-cb";
+ 						reg = <3>;
+ 						iommus = <&apps_smmu 0x1003 0x0>;
++						dma-coherent;
+ 					};
+ 
+ 					compute-cb@4 {
+ 						compatible = "qcom,fastrpc-compute-cb";
+ 						reg = <4>;
+ 						iommus = <&apps_smmu 0x1004 0x0>;
++						dma-coherent;
+ 					};
+ 
+ 					compute-cb@5 {
+@@ -4138,6 +4141,7 @@
+ 						reg = <5>;
+ 						iommus = <&apps_smmu 0x1005 0x0>;
+ 						qcom,nsessions = <5>;
++						dma-coherent;
+ 					};
+ 				};
+ 			};

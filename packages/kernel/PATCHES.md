@@ -1418,10 +1418,15 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   upstream: local
   notes: Adds the SC7180 CDSP PAS match, remoteproc, GLINK and non-secure FastRPC context banks used by SM7125. The hardware resources and firmware protocol are taken from the matching Atoll downstream description; only mainline drivers are used.
 
+- `patches/1329-fastrpc-limit-sm7125-cdsp-iova-window.patch`
+  source: armada
+  upstream: local
+  notes: Caps SM7125 CDSP context-bank IOVAs to the firmware's 0x80000000-0xf7ffffff window and enables FastRPC poll mode in sm7125_soc_data for Hexagon 692 user-PD shells.
+
 - `patches/1331-fastrpc-fallback-to-legacy-static-memory-mapping.patch`
   source: armada
   upstream: local
-  notes: For firmware rejecting MEM_MAP, use the older MMAP protocol only for static mappings without offsets or attributes, and pair it with the matching unmap operation.
+  notes: Falls back to 64-bit INIT_MMAP / INIT_MUNMAP for static zero-offset DMA-buffer mappings (FASTRPC_MAP_STATIC and ADSP_MMAP_DMA_BUFFER) when firmware rejects INIT_MEM_MAP, and routes fd-backed static FASTRPC_IOCTL_MMAP / MUNMAP requests from libcdsprpc.so through the same path.
 
 - `patches/1332-usb-typec-tcpm-add-xiaomi-mipps-uvdm-support.patch`
   source: armada
@@ -1467,7 +1472,13 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   source: armada
   upstream: local
   notes: Ports the downstream Xiaomi SM6250 PM6150 qpnp-qg fuel gauge with an in-kernel FIFO coulomb/OCV/cutoff loop and removes DEBUG log spam from smb1398-charger.c.
+
 - `patches/1341-drm-msm-dpu-rotator-fixes-and-sm7125.patch`
   source: armada
   upstream: local
   notes: Fixes offline SDE rotator non-virtual plane assignment, scanout fence racing, async-flip scratch slot hazards, UBWC writeback bank swizzling, source cropping, real-time kthread OPP scaling, and adds SM7125 Atoll support.
+
+- `patches/1342-arm64-dts-qcom-sc7180-add-sm7125-adsp-fastrpc.patch`
+  source: armada
+  upstream: local
+  notes: Marks the SC7180 ADSP FastRPC node non-secure so /dev/fastrpc-adsp is exposed for userspace SSC sensor daemons and marks compute-cb@3..5 cache-coherent to match apps_smmu and Atoll downstream.

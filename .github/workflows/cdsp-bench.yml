@@ -12,16 +12,26 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld llvm
-      - name: Build ARM host and Hexagon module
+      - name: Build ARM host and Hexagon V66 128B HVX module
         run: |
           set -euxo pipefail
           mkdir -p out
-          clang -O3 -Wall -Wextra -o out/armada-cdsp-bench tools/cdsp-bench/bench_host.c -ldl
-          clang --target=hexagon -mcpu=hexagonv65 -mhvx -O3 -ffreestanding -fPIC \
-            -shared -nostdlib -fuse-ld=lld -Wl,-soname,libarmada_bench_skel.so \
+          clang -O3 -Wall -Wextra -pthread -o out/armada-cdsp-bench \
+            tools/cdsp-bench/bench_host.c -ldl
+          clang --target=hexagon -mcpu=hexagonv66 -mhvx=v66 -mhvx-length=128B \
+            -O3 -Wall -Wextra -fshort-enums -G0 -ffreestanding -fPIC \
+            -fno-stack-protector -shared -nostdlib -fuse-ld=lld \
+            -Wl,-soname,libarmada_bench_skel.so \
             -o out/libarmada_bench_skel.so tools/cdsp-bench/bench_dsp.c
-          llvm-readelf -h out/libarmada_bench_skel.so
+          llvm-readelf -h -d out/libarmada_bench_skel.so
+          if llvm-readelf -d out/libarmada_bench_skel.so | grep -q 'NEEDED'; then
+            echo "ERROR: freestanding V66 DSP skeleton must not carry NEEDED dependencies" >&2
+            exit 1
+          fi
           llvm-readelf -Ws out/libarmada_bench_skel.so | grep armada_bench_skel_invoke
+          llvm-readelf -Ws out/libarmada_bench_skel.so | grep armada_bench_skel_handle_invoke
+          llvm-objdump -d --mcpu=hexagonv66 --mattr=+hvxv66,+hvx-length128b \
+            out/libarmada_bench_skel.so | grep -E 'vabsdiff|vrmpy|vmpy' | head -n 20
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: joyeuse-cdsp-benchmark

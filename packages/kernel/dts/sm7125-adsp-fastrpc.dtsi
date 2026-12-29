@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * SM7125 ADSP FastRPC remote heap and board wiring.
+ *
+ * Downstream Atoll reserves an 8 MiB, 4 MiB-aligned DMA pool for ADSP
+ * FastRPC and assigns it to VMIDs LPASS (0x16) and ADSP_HEAP (0x25).
+ * Keep the pool no-map because Linux 7.4 hyp-assigns the entire region
+ * away from HLOS during fastrpc probe.
+ */
+
+&reserved_memory {
+	adsp_rpc_remote_heap_mem: adsp-rpc-remote-heap {
+		compatible = "shared-dma-pool";
+		alloc-ranges = <0x0 0x00000000 0x0 0xffffffff>;
+		alignment = <0x0 0x400000>;
+		size = <0x0 0x800000>;
+		no-map;
+	};
+};
+
+&remoteproc_adsp {
+	glink-edge {
+		fastrpc {
+			compatible = "qcom,sm7125-fastrpc", "qcom,fastrpc";
+			memory-region = <&adsp_rpc_remote_heap_mem>;
+			/* LPASS, ADSP_HEAP */
+			qcom,vmids = <0x16 0x25>;
+		};
+	};
+};
