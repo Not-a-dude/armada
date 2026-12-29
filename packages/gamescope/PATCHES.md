@@ -156,6 +156,18 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
 
 - `patches/0058-vulkan-specialize-common-raster-state.patch`
   source: armada
-  notes: Specializes packed filter and CTM-presence state for one/two-layer
-  generic raster pipelines. Both values are part of the pipeline cache key.
-  Larger stacks retain UBO-driven filters and all CTMs. Preserves LUTs and FP32.
+  notes: Specializes packed filter, CTM-presence, and full-output layer coverage
+  state for one-to-three-layer raster pipelines. Larger stacks retain UBO-driven
+  filters and all CTMs. Preserves LUTs and FP32.
+
+- `patches/0059-vulkan-use-hardware-srgb-attachments-and-narrow-barriers.patch`
+  source: armada
+
+- `patches/0060-vulkan-scissored-multipass-raster-composition.patch`
+  source: armada
+
+- `patches/0061-vulkan-direct-raster-sgsr-upscaling.patch`
+  source: armada
+
+- `patches/0062-drm-async-composite-fence-and-prerotated-base-scaling.patch`
+  source: armada
