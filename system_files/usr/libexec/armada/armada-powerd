@@ -42,6 +42,28 @@ STATE_FILE = Path("/var/lib/armada/powerd.state")
 FACTORY_CONFIG_FILE = Path("/usr/share/armada/power-profiles.conf")
 CONFIG_FILE = Path("/etc/armada/power-profiles.conf")
 FAN_SAFE_PWM = 128
+GPU_AUTO_GOVERNORS = ("msm_ondemand", "simple_ondemand")
+DT_COMPATIBLE_PATH = Path("/sys/firmware/devicetree/base/compatible")
+SOC0_DIR = Path("/sys/devices/soc0")
+SOC_COMPATIBLES = {
+    "qcom,sm7125": "SM7125",
+    "qcom,sm7750": "SM7750",
+    "qcom,eliza": "SM7750",
+    "qcom,sm8250": "SM8250",
+    "qcom,sm8550": "SM8550",
+    "qcom,qcs8550": "SM8550",
+    "qcom,sm8650": "SM8650",
+    "qcom,sm8750": "SM8750",
+    "qcom,cq8725s": "SM8750",
+}
+SOC_IDS = {
+    "356": "SM8250",
+    "443": "SM7125",
+    "519": "SM8550",
+    "557": "SM8650",
+    "618": "SM8750",
+    "659": "SM7750",
+}
 
 
 def normalize_profile(profile):
@@ -358,7 +380,24 @@ class ArmadaPower:
         self.temp_paths = self.discover_temps()
 
     def cpu_device_class(self):
-        return self.env.get("ARMADA_SOC_CLASS", "")
+        soc = self.env.get("ARMADA_SOC_CLASS", "").strip()
+        if soc:
+            return soc
+        try:
+            raw_compat = DT_COMPATIBLE_PATH.read_bytes()
+        except OSError:
+            raw_compat = b""
+        for entry in raw_compat.split(b"\0"):
+            compat = entry.decode("ascii", errors="ignore").strip().lower()
+            if compat in SOC_COMPATIBLES:
+                return SOC_COMPATIBLES[compat]
+        soc_id = read_text(SOC0_DIR / "soc_id")
+        if soc_id in SOC_IDS:
+            return SOC_IDS[soc_id]
+        machine = read_text(SOC0_DIR / "machine").upper()
+        if machine in self.underclock_config:
+            return machine
+        return ""
 
     def apply_underclock_refs(self):
         device_class = self.cpu_device_class()
@@ -890,12 +929,20 @@ class ArmadaPower:
         self.apply_profile()
         self.fan_tick()
 
+    def write_gpu_auto_governor(self):
+        available = read_text(self.gpu / "available_governors").split()
+        candidates = [gov for gov in GPU_AUTO_GOVERNORS if gov in available] if available else GPU_AUTO_GOVERNORS
+        for governor in candidates:
+            if write_text(self.gpu / "governor", governor):
+                return governor
+        return ""
+
     def apply_gpu_auto(self):
         freqs = self.gpu_freqs()
         if not freqs:
             return
         min_freq, max_freq = self.resolved_gpu_auto_limits()
-        write_text(self.gpu / "governor", "simple_ondemand")
+        self.write_gpu_auto_governor()
         write_text(self.gpu / "min_freq", freqs[0])
         write_text(self.gpu / "max_freq", max_freq)
         write_text(self.gpu / "min_freq", min_freq)

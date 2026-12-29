@@ -1451,7 +1451,7 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
 - `patches/1336-drm-msm-gpu-devfreq-proportional-governor-and-early-deadline.patch`
   source: armada
   upstream: local
-  notes: Adds msm_ondemand GPU devfreq governor with cycle-weighted effective frequency, asymmetric EMA utilization, +2 OPP step cap, idle decay, and early vblank fence deadline miss detection.
+  notes: Adds the msm_ondemand GPU devfreq governor with cycle-weighted effective frequency, asymmetric EMA utilization (5/8 up, 1/4 down) around a 70% target with a 60%..78% deadband and 92% burst step-up, 4 ms micro-window sample accumulation, 20 ms inter-frame idle clamping, and a 10 ms non-compounding early-vblank deadline boost anchored to gov_freq and gated on active GPU submissions.
 
 - `patches/1338-power-supply-qcom-qg-fix-charging-soc-sleep-and-reboot.patch`
   source: armada
