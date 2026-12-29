@@ -1,4 +1,4 @@
-From: Armada <noreply@armada>
+From: Not-a-dude <honkhonkovic842@gmail.com>
 Subject: [PATCH] vulkan: specialize common raster filters and identity CTMs
 
 Specialize the existing packed filter state and CTM-presence mask for one or
