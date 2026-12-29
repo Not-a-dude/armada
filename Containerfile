@@ -134,6 +134,11 @@ COPY decky/armada-emulation/package.json decky/armada-emulation/package-lock.jso
 RUN npm ci
 COPY decky/armada-emulation/ ./
 RUN npm test && npm run build
+WORKDIR /build/armada-touch
+COPY decky/armada-touch/package.json decky/armada-touch/package-lock.json ./
+RUN npm ci
+COPY decky/armada-touch/ ./
+RUN npm test && npm run build
 
 FROM scratch AS ctx
 COPY build_files /build_files/
@@ -184,6 +189,7 @@ RUN --mount=type=bind,from=ctx,source=/,target=/ctx \
     --mount=type=bind,from=decky-build,source=/build/armada-control/dist,target=/packages/decky-dist \
     --mount=type=bind,from=decky-build,source=/build/armada-store/dist,target=/packages/decky-store-dist \
     --mount=type=bind,from=decky-build,source=/build/armada-emulation/dist,target=/packages/decky-emulation-dist \
+    --mount=type=bind,from=decky-build,source=/build/armada-touch/dist,target=/packages/decky-touch-dist \
     --mount=type=bind,from=armada-aurora,source=/rpms,target=/packages/armada-aurora \
     --mount=type=cache,dst=/var/cache \
     --mount=type=cache,dst=/var/log \

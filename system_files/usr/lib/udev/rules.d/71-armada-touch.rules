@@ -1,0 +1,7 @@
+# Grant the active Game Mode session access to touchscreens, motion sensors, and haptic actuators.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHSCREEN}=="1", GROUP="input", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_ACCELEROMETER}=="1", GROUP="input", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*haptic*|*vibrator*|*vibra*|pm8xxx-vib|aw8695-haptics|aw8624*|drv26*", GROUP="input", MODE="0660", TAG+="uaccess", ENV{FEEDBACKD_TYPE}="vibra"
+SUBSYSTEM=="iio", KERNEL=="iio:device*", GROUP="input", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="i2c-dev", KERNELS=="890000.i2c", GROUP="input", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="leds", KERNEL=="*vibrator*|*haptic*", RUN+="/bin/sh -c 'chgrp input /sys/class/leds/%k/activate /sys/class/leds/%k/duration /sys/class/leds/%k/state /sys/class/leds/%k/brightness 2>/dev/null; chmod g+w /sys/class/leds/%k/activate /sys/class/leds/%k/duration /sys/class/leds/%k/state /sys/class/leds/%k/brightness 2>/dev/null'"

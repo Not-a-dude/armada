@@ -158,7 +158,9 @@ CONFIG_LEDS_HTR3212=y
 CONFIG_LEDS_AW200XX=m                    # MANGMI Pocket Max + Air Y Pro
 
 # ============== Haptics ==============
+CONFIG_I2C_CHARDEV=y
 CONFIG_INPUT_AW86927=m
+CONFIG_INPUT_PM8XXX_VIBRATOR=m
 CONFIG_INPUT_QCOM_HV_HAPTICS=m              # required by SM8550/SM8750 AYN common DTSI
 
 # ============== PWM ==============

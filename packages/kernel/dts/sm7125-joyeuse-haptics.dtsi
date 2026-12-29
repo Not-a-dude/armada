@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Enable QUPv3 SE4 I2C (i2c4, gpio115/gpio116) for the Awinic AW8624 / TI
+ * DRV2624 205 Hz LRA haptic controller at 0x5a on Xiaomi Redmi Note 9 Pro
+ * (joyeuse), and release RSTN (gpio52) high by default so the actuator IC
+ * responds on I2C.
+ */
+
+&haptic_default_state {
+	/delete-property/ output-low;
+	output-high;
+};
+
+&i2c4 {
+	status = "okay";
+};

@@ -8,6 +8,8 @@ set -euxo pipefail
     /usr/share/decky-plugins/armada-store
 ./install-decky-plugin.sh /ctx/decky/armada-emulation /packages/decky-emulation-dist \
     /usr/share/decky-plugins/armada-emulation
+./install-decky-plugin.sh /ctx/decky/armada-touch /packages/decky-touch-dist \
+    /usr/share/decky-plugins/armada-touch
 # The Store's catalog is also its offline fallback; never ship an empty Store.
 test -f /usr/share/decky-plugins/armada-store/catalog-v1.json
 chmod 0755 /usr/lib/decky-loader/armada-decky-sync /usr/lib/decky-loader/armada-decky-loader
