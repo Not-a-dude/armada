@@ -1467,3 +1467,7 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   source: armada
   upstream: local
   notes: Ports the downstream Xiaomi SM6250 PM6150 qpnp-qg fuel gauge with an in-kernel FIFO coulomb/OCV/cutoff loop and removes DEBUG log spam from smb1398-charger.c.
+- `patches/1341-drm-msm-dpu-rotator-fixes-and-sm7125.patch`
+  source: armada
+  upstream: local
+  notes: Fixes offline SDE rotator non-virtual plane assignment, scanout fence racing, async-flip scratch slot hazards, UBWC writeback bank swizzling, source cropping, real-time kthread OPP scaling, and adds SM7125 Atoll support.

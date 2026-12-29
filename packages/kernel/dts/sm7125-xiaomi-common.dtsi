@@ -1094,3 +1094,5 @@
 	firmware-name = "qcom/sm7125/miatoll/venus.mbn";
 	status = "okay";
 };
+
+#include "sm7125-sde-rotator.dtsi"

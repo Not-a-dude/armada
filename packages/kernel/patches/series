@@ -408,3 +408,4 @@
 1338-power-supply-qcom-qg-fix-charging-soc-sleep-and-reboot.patch
 1339-usb-typec-tcpm-improve-joyeuse-auto-pps.patch
 1340-media-qcom-venus-use-full-NV12-size-for-compressed-buffers.patch
+1341-drm-msm-dpu-rotator-fixes-and-sm7125.patch
