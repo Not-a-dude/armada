@@ -117,25 +117,57 @@ to a commit, or `armada` if it's original; a URL source with no `notes` is verba
   source: https://gitlab.freedesktop.org/wlroots/wlroots/-/commit/34faf7a8f48513729856b505324b9dcefc5247c9.patch
   notes: Paths moved under subprojects/wlroots.
 
-- `patches/0050-wlserver-associate-spi-touchscreens-with-internal-monitor.patch`
+- `patches/0049-steamcompmgr-write-back-NET_WM_STATE-on-state-changes.patch`
+  source: https://github.com/ValveSoftware/gamescope/commit/5f071dcc60d8f96b0ef80f7c5ef5d181a6309ff9.patch
+  notes: Also checks the property's format, so a malformed one is not read past its end.
+
+- `patches/0050-steamcompmgr-resize-on-fullscreen-request-before-acknowledging-it.patch`
+  source: https://github.com/ValveSoftware/gamescope/commit/d175688ad4ec490dc7b0695c5c62f8807684a1f1.patch
+  notes: Context refreshed so the new function lands after the declaration it needs.
+
+- `patches/0051-drm-set-the-base-layer-s-blend-mode-instead-of-leaving-it-unset.patch`
   source: armada
 
-- `patches/0051-shaders-coalesce-rotated-composite-writes.patch`
+- `patches/0052-drm-use-coverage-for-the-partial-overlay-image-when-a-look-raises-black.patch`
   source: armada
 
-- `patches/0052-vulkan-raster-composite-for-blit-pass.patch`
+- `patches/0053-wlserver-hold-the-wlserver-lock-while-closing-the-KMS-device.patch`
+  source: https://github.com/ValveSoftware/gamescope/commit/a0e8076aca41f026de26d5f9e56c2eba28d075aa.patch
+  notes: Also covers the lease client's early return from patch 0013.
+
+- `patches/0054-wlserver-associate-spi-touchscreens-with-internal-monitor.patch`
+  source: armada
+
+- `patches/0055-shaders-coalesce-rotated-composite-writes.patch`
+  source: armada
+
+- `patches/0056-vulkan-raster-composite-for-blit-pass.patch`
   source: armada
   notes: Consolidates former patches 0037-0041: raster composition, compressed
   output with compute fallback, optional 8-bit output, and the SDR fast shader.
   Removes unused CTM flags and reuses the existing raster eligibility check.
-- `patches/0053-shaders-share-tetrahedral-lut-fetches.patch`
+
+- `patches/0057-shaders-share-tetrahedral-lut-fetches.patch`
   source: armada
   notes: Shares the four tetrahedral LUT fetches after the existing simplex
   selection. Preserves LUT contents, lookup addresses, interpolation weights,
   accumulation order and FP32 precision. Tested on Adreno 618 with byte-identical
   RGBA8 output for gradient and noise inputs.
-- `patches/0054-vulkan-specialize-common-raster-state.patch`
+
+- `patches/0058-vulkan-specialize-common-raster-state.patch`
   source: armada
-  notes: Specializes packed filter and CTM-presence state for one/two-layer
-  generic raster pipelines. Both values are part of the pipeline cache key.
-  Larger stacks retain UBO-driven filters and all CTMs. Preserves LUTs and FP32.
+  notes: Specializes packed filter, CTM-presence, and full-output layer coverage
+  state for one-to-three-layer raster pipelines. Larger stacks retain UBO-driven
+  filters and all CTMs. Preserves LUTs and FP32.
+
+- `patches/0059-vulkan-use-hardware-srgb-attachments-and-narrow-barriers.patch`
+  source: armada
+
+- `patches/0060-vulkan-scissored-multipass-raster-composition.patch`
+  source: armada
+
+- `patches/0061-vulkan-direct-raster-sgsr-upscaling.patch`
+  source: armada
+
+- `patches/0062-drm-async-composite-fence-and-prerotated-base-scaling.patch`
+  source: armada

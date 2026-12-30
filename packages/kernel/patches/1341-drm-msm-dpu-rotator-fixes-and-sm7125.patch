@@ -1,0 +1,1602 @@
+From cbca21892d28a8a7582d108ceaf27201d9e56881 Mon Sep 17 00:00:00 2001
+From: Not-a-dude <honkhonkovic842@gmail.com>
+Date: Tue, 29 Dec 2026 20:56:27 +0600
+Subject: [PATCH] drm/msm/dpu: fix offline SDE rotator and add SM7125 support
+
+Unify dpu_hw_rotator_driver's OF match table with dpu_hw_rotator_of_match
+so non-SM8250 rotator devices bind the platform stub for OPP table and
+PM runtime setup, and add qcom,sm7125-sde-rotator with per-SoC dpu_rot_cfg
+data (rot_sid 0x1c, default highest_bank_bit 14, Atoll CREQ/Danger/Safe
+LUTs, dynamic VBIF read/write OT limits, and NRT VBIF QoS priority capped
+at 3 below real-time DPU scanout). Program ROT_WB_UBWC_STATIC_CTRL on
+UBWC < 4.0 targets and preserve UNPACK_TIGHT/UNPACK_MSB plus
+DST_FORMAT_ALPHA_X in ROT_WB_DST_FORMAT so rotated UBWC macrotile bank
+swizzling and 10-bit or opaque RGB formats match SSPP decode.
+
+Hook dpu_plane_rot_check() into non-virtual dpu_plane_assign_resources()
+using the plane's fixed SSPP now that virtual planes are disabled by
+default, mark crtc_state->planes_changed across rotation, crop, position,
+visibility, and framebuffer dimension changes, and record the active
+scanout scratch slot in dpu_plane_rot_flush() so DRM_MODE_PAGE_FLIP_ASYNC
+commits cannot overwrite the live scanout buffer.
+
+Default dpu_rot_race to false so scanout fences signal strictly on
+ROT_DONE IRQ completion, and block racing even when manually enabled
+whenever SRC_OP_FLIP_UD writes bottom-up against top-down DPU scanout or
+the rotator clock cannot outpace scanout. Propagate timeout and hardware
+or UBWC error codes to both fences, fall back to the last valid rotated
+scratch buffer (or plane error solid fill when none exists), and drain
+VBIF XIN ports around ROTTOP_SW_RESET recovery.
+
+Replace the rotator workqueue with a SCHED_FIFO kthread_worker and scale
+the rotator OPP clock rate dynamically from (crop_w * crop_h * vrefresh),
+releasing clock and rail votes across idle, suspend, and teardown.
+
+Support integer and UBWC-tile-aligned source crops via ROT_SSPP_SRC_XY,
+ROT_SSPP_OUT_XY, ROT_SSPP_SRC_SIZE, and ROT_SSPP_OUT_SIZE into a
+crop_h x crop_w scratch buffer, returning -EINVAL on sub-pixel or
+unaligned UBWC crops for clean GPU composition fallback.
+---
+ .../gpu/drm/msm/disp/dpu1/dpu_hw_rotator.c    | 492 ++++++++++++++----
+ .../gpu/drm/msm/disp/dpu1/dpu_hw_rotator.h    |  19 +-
+ drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c     |  40 +-
+ drivers/gpu/drm/msm/disp/dpu1/dpu_plane.h     |   1 +
+ drivers/gpu/drm/msm/disp/dpu1/dpu_plane_rot.c | 253 +++++++--
+ drivers/gpu/drm/msm/disp/dpu1/dpu_plane_rot.h |   6 +-
+ 6 files changed, 632 insertions(+), 179 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_rotator.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_rotator.c
+index c84d36e..c724f0e 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_rotator.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_rotator.c
+@@ -5,9 +5,10 @@
+ #include <linux/dma-fence.h>
+ #include <linux/interconnect.h>
+ #include <linux/interrupt.h>
++#include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/kref.h>
+-#include <linux/io.h>
++#include <linux/kthread.h>
+ #include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -18,13 +19,16 @@
+ #include <linux/pm_opp.h>
+ #include <linux/pm_qos.h>
+ #include <linux/pm_runtime.h>
+-#include <linux/workqueue.h>
++#include <linux/sched.h>
+ #include <linux/soc/qcom/ubwc.h>
++#include <linux/workqueue.h>
+ 
+-#include <drm/drm_mode.h>
+-#include <drm/drm_gem.h>
++#include <drm/drm_crtc.h>
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_framebuffer.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_mode.h>
++#include <drm/drm_rect.h>
+ #include <drm/drm_vblank.h>
+ 
+ #include "msm_gem.h"
+@@ -34,6 +38,7 @@
+ 
+ #define ROTTOP_OFF		0x800
+ #define ROTTOP_HW_VERSION	(ROTTOP_OFF + 0x00)
++#define ROTTOP_SW_RESET		(ROTTOP_OFF + 0x20)
+ #define ROTTOP_SW_RESET_OVERRIDE (ROTTOP_OFF + 0x28)
+ #define ROTTOP_INTR_EN		(ROTTOP_OFF + 0x30)
+ #define ROTTOP_INTR_STATUS	(ROTTOP_OFF + 0x34)
+@@ -70,11 +75,12 @@
+ #define ROT_SSPP_FETCH_CONFIG	(SSPP_OFF + 0x48)
+ #define ROT_SSPP_DANGER_LUT	(SSPP_OFF + 0x60)
+ #define ROT_SSPP_SAFE_LUT	(SSPP_OFF + 0x64)
++#define ROT_SSPP_QOS_CTRL	(SSPP_OFF + 0x6C)
+ #define ROT_SSPP_SRC_ADDR_SW_STATUS (SSPP_OFF + 0x70)
+ #define ROT_SSPP_CREQ_LUT_0	(SSPP_OFF + 0x74)
+ #define ROT_SSPP_CREQ_LUT_1	(SSPP_OFF + 0x78)
+-#define ROT_SSPP_UBWC_ERROR_STATUS (SSPP_OFF + 0x138)
+ #define ROT_SSPP_CDP_CNTL	(SSPP_OFF + 0x134)
++#define ROT_SSPP_UBWC_ERROR_STATUS (SSPP_OFF + 0x138)
+ 
+ #define WB_OFF			0xB00
+ #define ROT_WB_DST_FORMAT	(WB_OFF + 0x000)
+@@ -88,10 +94,13 @@
+ #define ROT_WB_DST_YSTRIDE1	(WB_OFF + 0x020)
+ #define ROT_WB_DST_WRITE_CONFIG	(WB_OFF + 0x048)
+ #define ROT_WB_OUT_SIZE		(WB_OFF + 0x074)
++#define ROT_WB_DST_ALPHA_X_VALUE (WB_OFF + 0x078)
+ #define ROT_WB_DANGER_LUT	(WB_OFF + 0x084)
+ #define ROT_WB_SAFE_LUT		(WB_OFF + 0x088)
++#define ROT_WB_QOS_CTRL		(WB_OFF + 0x090)
+ #define ROT_WB_CREQ_LUT_0	(WB_OFF + 0x098)
+ #define ROT_WB_CREQ_LUT_1	(WB_OFF + 0x09C)
++#define ROT_WB_UBWC_STATIC_CTRL	(WB_OFF + 0x144)
+ #define ROT_WB_DST_ADDR_SW_STATUS (WB_OFF + 0x2B0)
+ #define ROT_WB_CDP_CNTL		(WB_OFF + 0x2B4)
+ #define ROT_WB_UBWC_ERROR_STATUS (WB_OFF + 0x2BC)
+@@ -101,6 +110,7 @@
+ #define SRC_FORMAT_ALPHA_EN	BIT(8)
+ #define SRC_FORMAT_ROT90	BIT(11)
+ #define SRC_FORMAT_DX		BIT(14)
++#define DST_FORMAT_ALPHA_X	BIT(14)
+ #define SRC_FORMAT_UNPACK_TIGHT	BIT(17)
+ #define SRC_FORMAT_UNPACK_MSB	BIT(18)
+ #define DST_FORMAT_PACK_DX	BIT(21)
+@@ -119,8 +129,9 @@
+ #define CDP_CNTL_PRELOAD_64	BIT(3)
+ 
+ #define FETCH_CFG		0x00087
++#define UBWC_CTRL_MAL_64B	BIT(8)
+ #define UBWC_CTRL_V3_PLUS	BIT(30)
+-
++#define UBWC_ERROR_CLEAR	BIT(31)
+ 
+ #define SID_ROT_RD		0x20
+ #define SID_ROT_WR		0x24
+@@ -128,28 +139,96 @@
+ 
+ #define VBIF_XIN_SSPP		0
+ #define VBIF_XIN_WB		1
++#define VBIF_CLK_FORCE_CTRL0	0x008
+ #define VBIF_WRITE_GATHER_EN	0x0AC
++#define VBIF_IN_RD_LIM_CONF0	0x0B0
++#define VBIF_IN_WR_LIM_CONF0	0x0C0
+ #define VBIF_OUT_AXI_AMEMTYPE_CONF0 0x160
+ #define VBIF_XIN_HALT_CTRL0	0x200
+ #define VBIF_XIN_HALT_CTRL1	0x204
+ #define VBIF_QOS_RP_REMAP_000	0x550
+ #define VBIF_QOS_LVL_REMAP_000	0x590
+ #define VBIF_QOS_LEVELS		8
+-#define VBIF_QOS_PRIORITY	3
+ #define VBIF_MEMTYPE		3
+ 
+ #define ROT_ICC_IDLE_MS		100
+-
+-#define ROT_OPP_IDLE_MS		1
++#define ROT_OPP_IDLE_MS		35
++#define ROT_TIMEOUT_MS		100
+ 
+ /* the first 128-line strip plus the scanout's prefetch, with margin */
+ #define ROT_RACE_MIN_US		800
+ 
+ #define ROT_QOS_LATENCY_US	100
+ 
++struct dpu_rot_cfg {
++	u32 rot_sid;
++	u32 default_hbb;
++	u32 max_ot_limit;
++	u64 creq_lut_linear;
++	u64 creq_lut_ubwc;
++	u64 wb_creq_lut;
++	u32 danger_lut_linear;
++	u32 danger_lut_ubwc;
++	u32 wb_danger_lut;
++	u32 safe_lut_linear;
++	u32 safe_lut_ubwc;
++	u32 wb_safe_lut;
++	u8 vbif_qos[VBIF_QOS_LEVELS];
++};
++
++static const struct dpu_rot_cfg sm6115_rot_cfg = {
++	.rot_sid = ROT_SID_ID,
++	.default_hbb = 14,
++	.max_ot_limit = 16,
++	.creq_lut_linear = 0x0011222222335777ULL,
++	.creq_lut_ubwc = 0x0011223344556677ULL,
++	.wb_creq_lut = 0x0011223344556677ULL,
++	.danger_lut_linear = 0x000000ff,
++	.danger_lut_ubwc = 0x0000ffff,
++	.wb_danger_lut = 0x000000ff,
++	.safe_lut_linear = 0x0000fff0,
++	.safe_lut_ubwc = 0x0000ff00,
++	.wb_safe_lut = 0x0000ffff,
++	.vbif_qos = { 1, 1, 2, 2, 2, 3, 3, 3 },
++};
++
++/* Cap NRT VBIF priority at 3 below real-time DPU scanout (3..6). */
++static const struct dpu_rot_cfg sm7125_rot_cfg = {
++	.rot_sid = ROT_SID_ID,
++	.default_hbb = 14,
++	.max_ot_limit = 32,
++	.creq_lut_linear = 0x0011222222335777ULL,
++	.creq_lut_ubwc = 0x0011223344556677ULL,
++	.wb_creq_lut = 0x0011223344556677ULL,
++	.danger_lut_linear = 0x000000ff,
++	.danger_lut_ubwc = 0x0000ffff,
++	.wb_danger_lut = 0x000000ff,
++	.safe_lut_linear = 0x0000fff0,
++	.safe_lut_ubwc = 0x0000ff00,
++	.wb_safe_lut = 0x0000ffff,
++	.vbif_qos = { 1, 1, 2, 2, 2, 3, 3, 3 },
++};
++
++static const struct dpu_rot_cfg sm8250_rot_cfg = {
++	.rot_sid = ROT_SID_ID,
++	.default_hbb = 16,
++	.max_ot_limit = 32,
++	.creq_lut_linear = 0x0011222222223357ULL,
++	.creq_lut_ubwc = 0x0011223344556677ULL,
++	.wb_creq_lut = 0x0011223344556677ULL,
++	.danger_lut_linear = 0x000000ff,
++	.danger_lut_ubwc = 0x0000ffff,
++	.wb_danger_lut = 0x000000ff,
++	.safe_lut_linear = 0x0000fff0,
++	.safe_lut_ubwc = 0x0000fff0,
++	.wb_safe_lut = 0x0000ffff,
++	.vbif_qos = { 3, 3, 3, 3, 3, 3, 3, 3 },
++};
++
+ static const struct of_device_id dpu_hw_rotator_of_match[] = {
+-	{ .compatible = "qcom,sm6115-sde-rotator" },
+-	{ .compatible = "qcom,sm8250-sde-rotator" },
++	{ .compatible = "qcom,sm6115-sde-rotator", .data = &sm6115_rot_cfg },
++	{ .compatible = "qcom,sm7125-sde-rotator", .data = &sm7125_rot_cfg },
++	{ .compatible = "qcom,sm8250-sde-rotator", .data = &sm8250_rot_cfg },
+ 	{ }
+ };
+ 
+@@ -165,23 +244,50 @@ static inline u32 rrd(struct dpu_hw_rotator *r, u32 off)
+ 
+ static void rot_sid_setup(struct dpu_hw_rotator *rot)
+ {
++	u32 sid = rot->cfg ? rot->cfg->rot_sid : ROT_SID_ID;
++
+ 	if (!rot->sid)
+ 		return;
+-	writel_relaxed(ROT_SID_ID, rot->sid + SID_ROT_RD);
+-	writel_relaxed(ROT_SID_ID, rot->sid + SID_ROT_WR);
++	writel_relaxed(sid, rot->sid + SID_ROT_RD);
++	writel_relaxed(sid, rot->sid + SID_ROT_WR);
+ }
+ 
++static void rot_vbif_halt_xin(struct dpu_hw_rotator *rot, u32 xin)
++{
++	u32 clk_ctrl, v;
++
++	if (!rot->vbif)
++		return;
++
++	clk_ctrl = readl_relaxed(rot->vbif + VBIF_CLK_FORCE_CTRL0);
++	if (!(clk_ctrl & BIT(xin)))
++		writel_relaxed(clk_ctrl | BIT(xin),
++			       rot->vbif + VBIF_CLK_FORCE_CTRL0);
++
++	v = readl_relaxed(rot->vbif + VBIF_XIN_HALT_CTRL0);
++	writel_relaxed(v | BIT(xin), rot->vbif + VBIF_XIN_HALT_CTRL0);
++	readl_relaxed_poll_timeout(rot->vbif + VBIF_XIN_HALT_CTRL1, v,
++				   v & BIT(xin), 100, 5000);
++	v = readl_relaxed(rot->vbif + VBIF_XIN_HALT_CTRL0);
++	writel_relaxed(v & ~BIT(xin), rot->vbif + VBIF_XIN_HALT_CTRL0);
++
++	if (!(clk_ctrl & BIT(xin)))
++		writel_relaxed(clk_ctrl, rot->vbif + VBIF_CLK_FORCE_CTRL0);
++}
+ 
+ static void rot_vbif_setup(struct dpu_hw_rotator *rot)
+ {
+-	u32 qos = (VBIF_QOS_PRIORITY << (VBIF_XIN_SSPP * 4)) |
+-		  (VBIF_QOS_PRIORITY << (VBIF_XIN_WB * 4));
++	const struct dpu_rot_cfg *cfg = rot->cfg;
+ 	u32 i;
+ 
+ 	if (!rot->vbif)
+ 		return;
+ 
+ 	for (i = 0; i < VBIF_QOS_LEVELS; i++) {
++		u32 prio = cfg ? cfg->vbif_qos[i] : 3;
++		u32 qos = (prio << (VBIF_XIN_SSPP * 4)) |
++			  (prio << (VBIF_XIN_WB * 4));
++
+ 		writel_relaxed(qos, rot->vbif + VBIF_QOS_RP_REMAP_000 + i * 8);
+ 		writel_relaxed(qos, rot->vbif + VBIF_QOS_LVL_REMAP_000 + i * 8);
+ 	}
+@@ -190,21 +296,51 @@ static void rot_vbif_setup(struct dpu_hw_rotator *rot)
+ 		       rot->vbif + VBIF_OUT_AXI_AMEMTYPE_CONF0);
+ 
+ 	writel_relaxed(BIT(VBIF_XIN_WB), rot->vbif + VBIF_WRITE_GATHER_EN);
++	rot->ot_lim = 0;
+ }
+ 
+-static void rot_vbif_halt_xin(struct dpu_hw_rotator *rot, u32 xin)
++static void rot_vbif_set_ot_limit(struct dpu_hw_rotator *rot, u32 w, u32 h,
++				  u32 fps)
+ {
+-	u32 v;
++	u32 max_lim = rot->cfg ? rot->cfg->max_ot_limit : 32;
++	u64 pps = (u64)w * h * max(fps, 30U);
++	u32 lim, clk_ctrl, val;
+ 
+-	if (!rot->vbif)
++	if (!rot->vbif || !max_lim)
+ 		return;
+ 
+-	v = readl_relaxed(rot->vbif + VBIF_XIN_HALT_CTRL0);
+-	writel_relaxed(v | BIT(xin), rot->vbif + VBIF_XIN_HALT_CTRL0);
+-	readl_relaxed_poll_timeout(rot->vbif + VBIF_XIN_HALT_CTRL1, v,
+-				   v & BIT(xin), 100, 5000);
+-	v = readl_relaxed(rot->vbif + VBIF_XIN_HALT_CTRL0);
+-	writel_relaxed(v & ~BIT(xin), rot->vbif + VBIF_XIN_HALT_CTRL0);
++	if (pps <= 1920ULL * 1080 * 30)
++		lim = 4;
++	else if (pps <= 1920ULL * 1080 * 60)
++		lim = 8;
++	else if (pps <= 2560ULL * 1600 * 60)
++		lim = 16;
++	else
++		lim = max_lim;
++
++	lim = min(lim, max_lim);
++	if (rot->ot_lim == lim)
++		return;
++
++	clk_ctrl = readl_relaxed(rot->vbif + VBIF_CLK_FORCE_CTRL0);
++	writel_relaxed(clk_ctrl | BIT(VBIF_XIN_SSPP) | BIT(VBIF_XIN_WB),
++		       rot->vbif + VBIF_CLK_FORCE_CTRL0);
++
++	val = readl_relaxed(rot->vbif + VBIF_IN_RD_LIM_CONF0);
++	val &= ~(0xffU << (VBIF_XIN_SSPP * 8));
++	val |= (lim & 0xffU) << (VBIF_XIN_SSPP * 8);
++	writel_relaxed(val, rot->vbif + VBIF_IN_RD_LIM_CONF0);
++
++	val = readl_relaxed(rot->vbif + VBIF_IN_WR_LIM_CONF0);
++	val &= ~(0xffU << (VBIF_XIN_WB * 8));
++	val |= (lim & 0xffU) << (VBIF_XIN_WB * 8);
++	writel_relaxed(val, rot->vbif + VBIF_IN_WR_LIM_CONF0);
++
++	rot_vbif_halt_xin(rot, VBIF_XIN_SSPP);
++	rot_vbif_halt_xin(rot, VBIF_XIN_WB);
++
++	writel_relaxed(clk_ctrl, rot->vbif + VBIF_CLK_FORCE_CTRL0);
++	rot->ot_lim = lim;
+ }
+ 
+ static bool rot_irq_ok(struct dpu_hw_rotator *rot)
+@@ -228,21 +364,30 @@ static irqreturn_t rot_isr(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
+-
+ static void rot_reset(struct dpu_hw_rotator *rot)
+ {
+ 	u32 op_mode;
+ 
++	rwr(rot, ROTTOP_INTR_EN, 0);
++	/* Drain in-flight VBIF AXI transactions before asserting core reset. */
++	rot_vbif_halt_xin(rot, VBIF_XIN_SSPP);
++	rot_vbif_halt_xin(rot, VBIF_XIN_WB);
++
++	rwr(rot, ROTTOP_SW_RESET, 1);
+ 	rwr(rot, ROTTOP_SW_RESET_OVERRIDE, 1);
+ 	wmb();
+-	usleep_range(10000, 20000);
++	usleep_range(1000, 2000);
+ 	op_mode = rrd(rot, ROTTOP_OP_MODE);
+ 	rwr(rot, ROTTOP_OP_MODE, op_mode & ~ROTTOP_OP_MODE_SBUF_MASK);
++	rwr(rot, ROTTOP_SW_RESET, 0);
+ 	rwr(rot, ROTTOP_SW_RESET_OVERRIDE, 0);
++	wmb();
++
+ 	rot_vbif_halt_xin(rot, VBIF_XIN_SSPP);
+ 	rot_vbif_halt_xin(rot, VBIF_XIN_WB);
+-	rwr(rot, ROTTOP_INTR_EN, 0);
+ 	rwr(rot, ROTTOP_INTR_CLEAR, ROT_DONE_MASK);
++	rot_sid_setup(rot);
++	rot_vbif_setup(rot);
+ }
+ 
+ bool dpu_hw_rotator_accepts(struct dpu_hw_rotator *rot,
+@@ -288,19 +433,37 @@ static u32 rot_ubwc_static_ctrl(const struct qcom_ubwc_cfg_data *cfg, u32 hbb)
+ 		return UBWC_CTRL_V3_PLUS;
+ 	if (cfg->ubwc_enc_version >= UBWC_3_0)
+ 		return UBWC_CTRL_V3_PLUS | qcom_ubwc_swizzle(cfg) | (hbb << 4);
+-	return (qcom_ubwc_swizzle(cfg) & 1) | (hbb << 4);
++	if (cfg->ubwc_enc_version == UBWC_1_0)
++		return UBWC_CTRL_MAL_64B | (hbb << 4) |
++		       (qcom_ubwc_swizzle(cfg) & UBWC_SWIZZLE_ENABLE_LVL1);
++	return (hbb << 4) | (qcom_ubwc_swizzle(cfg) & UBWC_SWIZZLE_ENABLE_LVL1);
+ }
+ 
++static u32 rot_src_op_mode(u32 rotation, bool ubwc)
++{
++	u32 op_mode = SRC_OP_PE_OVERRIDE;
++
++	if (ubwc)
++		op_mode |= SRC_OP_BWC_DEC_EN;
++	if (rotation & (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_180))
++		op_mode ^= (SRC_OP_FLIP_LR | SRC_OP_FLIP_UD);
++	if (rotation & DRM_MODE_REFLECT_X)
++		op_mode ^= SRC_OP_FLIP_LR;
++	if (rotation & DRM_MODE_REFLECT_Y)
++		op_mode ^= SRC_OP_FLIP_UD;
++
++	return op_mode;
++}
+ 
+ static unsigned int dpu_rot_clk_mhz;
+ module_param(dpu_rot_clk_mhz, uint, 0644);
+ MODULE_PARM_DESC(dpu_rot_clk_mhz,
+-		 "rotator clock in MHz for a job that can't race the scanout (0: fastest OPP, or the DPU core clock without an OPP table)");
++		 "rotator clock override in MHz (0: scale OPP dynamically by workload)");
+ 
+-static bool dpu_rot_race = true;
++static bool dpu_rot_race;
+ module_param(dpu_rot_race, bool, 0644);
+ MODULE_PARM_DESC(dpu_rot_race,
+-		 "scan out a rotated frame once the rotator starts on it; it writes top down faster than the scanout, even at the lowest OPP");
++		 "allow scanout to start early on top-down rotations when rotator clock stays ahead of scanout (default: false)");
+ 
+ static bool rot_has_opp(struct dpu_hw_rotator *rot)
+ {
+@@ -327,24 +490,50 @@ static bool rot_has_opp(struct dpu_hw_rotator *rot)
+ 	return true;
+ }
+ 
++/* 2 px/clk throughput with 5.5x vblank headroom (rate = pps * 11 / 4). */
++static unsigned long rot_calc_clk_rate(u32 w, u32 h, u32 fps)
++{
++	if (dpu_rot_clk_mhz)
++		return dpu_rot_clk_mhz * 1000000UL;
++
++	return DIV_ROUND_UP_ULL((u64)w * h * max(fps, 30U) * 11, 4);
++}
++
+ /* with an OPP table the rail is raised before the clock and lowered after */
+-static void rot_clk_set_rate(struct dpu_hw_rotator *rot, bool job)
++static unsigned long rot_clk_set_rate(struct dpu_hw_rotator *rot,
++				      unsigned long req_rate)
+ {
+-	unsigned long rate = dpu_rot_clk_mhz * 1000000UL;
++	unsigned long rate = req_rate;
++	struct dev_pm_opp *opp;
+ 
+ 	if (rot_has_opp(rot)) {
+-		if (!job)
++		if (!rate)
+ 			rate = rot->opp_min;
+-		else if (!rate)
++		else
++			rate = clamp(rate, rot->opp_min, rot->opp_max);
++
++		opp = dev_pm_opp_find_freq_ceil(rot->dev, &rate);
++		if (IS_ERR(opp))
+ 			rate = rot->opp_max;
+-		dev_pm_opp_set_rate(rot->dev, rate);
+-		return;
++		else
++			dev_pm_opp_put(opp);
++
++		if (rot->clk_rate != rate &&
++		    !dev_pm_opp_set_rate(rot->dev, rate))
++			rot->clk_rate = rate;
++		return rot->clk_rate ? rot->clk_rate : rate;
+ 	}
+ 
++	if (!rate)
++		rate = dpu_rot_clk_mhz * 1000000UL;
+ 	if (!rate && rot->core_clk)
+ 		rate = clk_get_rate(rot->core_clk);
+-	if (rate)
+-		clk_set_rate(rot->rot_clk, clk_round_rate(rot->rot_clk, rate));
++	if (rate) {
++		rate = clk_round_rate(rot->rot_clk, rate);
++		if (rot->clk_rate != rate && !clk_set_rate(rot->rot_clk, rate))
++			rot->clk_rate = rate;
++	}
++	return rot->clk_rate ? rot->clk_rate : rate;
+ }
+ 
+ static void rot_opp_idle(struct work_struct *work)
+@@ -352,7 +541,11 @@ static void rot_opp_idle(struct work_struct *work)
+ 	struct dpu_hw_rotator *rot = container_of(to_delayed_work(work),
+ 						  struct dpu_hw_rotator, opp_idle);
+ 
+-	rot_clk_set_rate(rot, false);
++	if (!mutex_trylock(&rot->job_lock))
++		return;
++	if (rot->clk_on)
++		rot_clk_set_rate(rot, 0);
++	mutex_unlock(&rot->job_lock);
+ }
+ 
+ static void rot_bw_idle(struct work_struct *work)
+@@ -384,7 +577,6 @@ static void rot_bw_kick(struct dpu_hw_rotator *rot, u64 bw)
+ 			 msecs_to_jiffies(ROT_ICC_IDLE_MS));
+ }
+ 
+-
+ void dpu_hw_rotator_resume(struct dpu_hw_rotator *rot)
+ {
+ 	if (IS_ERR_OR_NULL(rot))
+@@ -392,7 +584,7 @@ void dpu_hw_rotator_resume(struct dpu_hw_rotator *rot)
+ 	/* the rotator's rail vote only counts while it is runtime active */
+ 	if (rot_has_opp(rot) && !rot->rpm_active)
+ 		rot->rpm_active = !pm_runtime_resume_and_get(rot->dev);
+-	rot_clk_set_rate(rot, false);
++	rot_clk_set_rate(rot, 0);
+ 	if (rot->clk_on || clk_prepare_enable(rot->rot_clk))
+ 		return;
+ 	rot->clk_on = true;
+@@ -412,6 +604,7 @@ void dpu_hw_rotator_suspend(struct dpu_hw_rotator *rot)
+ 	if (rot->clk_on)
+ 		clk_disable_unprepare(rot->rot_clk);
+ 	rot->clk_on = false;
++	rot->clk_rate = 0;
+ 	if (rot->opp_max)
+ 		dev_pm_opp_set_rate(rot->dev, 0);
+ 	if (rot->rpm_active) {
+@@ -423,17 +616,24 @@ void dpu_hw_rotator_suspend(struct dpu_hw_rotator *rot)
+ 
+ static int rot_run(struct dpu_hw_rotator *rot, const struct msm_format *fmt,
+ 		   const struct dpu_hw_fmt_layout *src,
++		   const struct drm_rect *crop,
+ 		   const struct dpu_hw_fmt_layout *dst, u32 rotation, u32 fps)
+ {
++	const struct dpu_rot_cfg *cfg = rot->cfg;
+ 	bool rot90 = rotation & (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270);
+ 	bool ubwc = MSM_FORMAT_IS_UBWC(fmt);
+-	u32 w = src->width, h = src->height;
++	u32 cx = crop ? crop->x1 : 0;
++	u32 cy = crop ? crop->y1 : 0;
++	u32 cw = crop ? drm_rect_width(crop) : src->width;
++	u32 ch = crop ? drm_rect_height(crop) : src->height;
+ 	u32 dw = dst->width, dh = dst->height;
+-	u32 op_mode = SRC_OP_PE_OVERRIDE;
++	u32 op_mode = rot_src_op_mode(rotation, ubwc);
+ 	u32 fetch_cfg = FETCH_CFG;
+ 	u32 src_format, dst_format, unpack, ubwc_ctrl = 0, write_cfg = 0;
+ 	u32 cdp = CDP_CNTL_ENABLE | CDP_CNTL_PRELOAD_64;
+-	u32 status, intr;
++	u64 sspp_creq, wb_creq;
++	u32 sspp_danger, sspp_safe, wb_danger, wb_safe;
++	u32 status, intr, ubwc_err = 0;
+ 	int ret;
+ 
+ 	/* system suspend may have cut the clock while a job waited for the lock */
+@@ -441,17 +641,16 @@ static int rot_run(struct dpu_hw_rotator *rot, const struct msm_format *fmt,
+ 		return -EIO;
+ 
+ 	if (rot->has_ubwc) {
+-		fetch_cfg |= rot->hbb << 18;
+-		ubwc_ctrl = rot_ubwc_static_ctrl(rot->dpu_kms->mdss, rot->hbb);
+-		write_cfg = rot->hbb << 8;
++		fetch_cfg |= (rot->hbb & 0x3) << 18;
++		ubwc_ctrl = rot_ubwc_static_ctrl(rot->dpu_kms->mdss,
++						 rot->hbb & 0x3);
++		write_cfg = (rot->hbb & 0x3) << 8;
+ 	}
+ 	if (ubwc) {
+-		op_mode |= SRC_OP_BWC_DEC_EN;
+ 		cdp |= CDP_CNTL_UBWC_META | CDP_CNTL_TILE_AMORTIZE;
+ 	} else {
+ 		unsigned int i;
+ 
+-
+ 		write_cfg |= WB_NO_PARTIAL_WRITES;
+ 		for (i = 0; i < ARRAY_SIZE(dst->plane_pitch); i++)
+ 			if (dst->plane_pitch[i] & PARTIAL_WRITE_ALIGN)
+@@ -475,30 +674,33 @@ static int rot_run(struct dpu_hw_rotator *rot, const struct msm_format *fmt,
+ 	unpack = (fmt->element[3] << 24) | (fmt->element[2] << 16) |
+ 		 (fmt->element[1] << 8) | (fmt->element[0] << 0);
+ 
+-	dst_format = src_format & ~(SRC_FORMAT_ROT90 | SRC_FORMAT_DX |
+-				    SRC_FORMAT_UNPACK_TIGHT | SRC_FORMAT_UNPACK_MSB);
++	dst_format = src_format & ~(SRC_FORMAT_ROT90 | SRC_FORMAT_DX);
+ 	dst_format |= SRC_FORMAT_ALPHA_EN;
++	if (!fmt->alpha_enable)
++		dst_format |= DST_FORMAT_ALPHA_X;
+ 	if (MSM_FORMAT_IS_DX(fmt))
+ 		dst_format |= DST_FORMAT_PACK_DX;
+ 
++	sspp_creq = cfg ? (ubwc ? cfg->creq_lut_ubwc : cfg->creq_lut_linear) : 0;
++	sspp_danger = cfg ? (ubwc ? cfg->danger_lut_ubwc : cfg->danger_lut_linear) : 0;
++	sspp_safe = cfg ? (ubwc ? cfg->safe_lut_ubwc : cfg->safe_lut_linear) : 0xffff;
++	wb_creq = cfg ? cfg->wb_creq_lut : 0;
++	wb_danger = cfg ? cfg->wb_danger_lut : 0;
++	wb_safe = cfg ? cfg->wb_safe_lut : 0xffff;
+ 
+-	if (rotation & (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_180))
+-		op_mode ^= (SRC_OP_FLIP_LR | SRC_OP_FLIP_UD);
+-
+-	rot_bw_kick(rot, (u64)(src->total_size + dst->total_size) * fps);
++	rot_bw_kick(rot, (u64)dst->total_size * 2 * max(fps, 30U));
+ 	cancel_delayed_work_sync(&rot->opp_idle);
+-	rot_clk_set_rate(rot, !rot->race_job);
++	rot_clk_set_rate(rot, rot_calc_clk_rate(cw, ch, fps));
+ 	rot_sid_setup(rot);
+-	rot_vbif_setup(rot);
+-
++	rot_vbif_set_ot_limit(rot, cw, ch, fps);
+ 
+ 	rwr(rot, ROTTOP_START_CTRL, 0);
+ 
+-	rwr(rot, ROT_SSPP_SRC_SIZE, (h << 16) | w);
+-	rwr(rot, ROT_SSPP_SRC_IMG_SIZE, (h << 16) | w);
+-	rwr(rot, ROT_SSPP_SRC_XY, 0);
+-	rwr(rot, ROT_SSPP_OUT_SIZE, (h << 16) | w);
+-	rwr(rot, ROT_SSPP_OUT_XY, 0);
++	rwr(rot, ROT_SSPP_SRC_SIZE, (ch << 16) | cw);
++	rwr(rot, ROT_SSPP_SRC_IMG_SIZE, 0);
++	rwr(rot, ROT_SSPP_SRC_XY, (cy << 16) | cx);
++	rwr(rot, ROT_SSPP_OUT_SIZE, (ch << 16) | cw);
++	rwr(rot, ROT_SSPP_OUT_XY, (cy << 16) | cx);
+ 	rwr(rot, ROT_SSPP_SRC0_ADDR, src->plane_addr[0]);
+ 	rwr(rot, ROT_SSPP_SRC1_ADDR, src->plane_addr[1]);
+ 	rwr(rot, ROT_SSPP_SRC2_ADDR, src->plane_addr[2]);
+@@ -513,12 +715,17 @@ static int rot_run(struct dpu_hw_rotator *rot, const struct msm_format *fmt,
+ 	rwr(rot, ROT_SSPP_FETCH_CONFIG, fetch_cfg);
+ 	rwr(rot, ROT_SSPP_UBWC_STATIC_CTRL, ubwc_ctrl);
+ 	rwr(rot, ROT_SSPP_SRC_ADDR_SW_STATUS, 0);
+-	rwr(rot, ROT_SSPP_CREQ_LUT_0, 0);
+-	rwr(rot, ROT_SSPP_CREQ_LUT_1, 0);
+-	rwr(rot, ROT_SSPP_DANGER_LUT, 0);
+-	rwr(rot, ROT_SSPP_SAFE_LUT, 0xffff);
++	rwr(rot, ROT_SSPP_CREQ_LUT_0, lower_32_bits(sspp_creq));
++	rwr(rot, ROT_SSPP_CREQ_LUT_1, upper_32_bits(sspp_creq));
++	rwr(rot, ROT_SSPP_DANGER_LUT, sspp_danger);
++	rwr(rot, ROT_SSPP_SAFE_LUT, sspp_safe);
++	rwr(rot, ROT_SSPP_QOS_CTRL, 0);
+ 	rwr(rot, ROT_SSPP_CDP_CNTL, cdp);
++	if (ubwc)
++		rwr(rot, ROT_SSPP_UBWC_ERROR_STATUS, UBWC_ERROR_CLEAR);
+ 
++	if (!fmt->alpha_enable)
++		rwr(rot, ROT_WB_DST_ALPHA_X_VALUE, 0xff);
+ 	rwr(rot, ROT_WB_DST_FORMAT, dst_format);
+ 	rwr(rot, ROT_WB_DST_OP_MODE, ubwc ? WB_OP_BWC_ENC_EN : 0);
+ 	rwr(rot, ROT_WB_DST_PACK_PATTERN, unpack);
+@@ -534,12 +741,17 @@ static int rot_run(struct dpu_hw_rotator *rot, const struct msm_format *fmt,
+ 	rwr(rot, ROT_WB_OUT_IMG_SIZE, (dh << 16) | dw);
+ 	rwr(rot, ROT_WB_OUT_XY, 0);
+ 	rwr(rot, ROT_WB_DST_WRITE_CONFIG, write_cfg);
++	if (rot->has_ubwc && rot->dpu_kms->mdss->ubwc_enc_version < UBWC_4_0)
++		rwr(rot, ROT_WB_UBWC_STATIC_CTRL, ubwc_ctrl);
+ 	rwr(rot, ROT_WB_DST_ADDR_SW_STATUS, 0);
+-	rwr(rot, ROT_WB_CREQ_LUT_0, 0);
+-	rwr(rot, ROT_WB_CREQ_LUT_1, 0);
+-	rwr(rot, ROT_WB_DANGER_LUT, 0);
+-	rwr(rot, ROT_WB_SAFE_LUT, 0xffff);
++	rwr(rot, ROT_WB_CREQ_LUT_0, lower_32_bits(wb_creq));
++	rwr(rot, ROT_WB_CREQ_LUT_1, upper_32_bits(wb_creq));
++	rwr(rot, ROT_WB_DANGER_LUT, wb_danger);
++	rwr(rot, ROT_WB_SAFE_LUT, wb_safe);
++	rwr(rot, ROT_WB_QOS_CTRL, 0);
+ 	rwr(rot, ROT_WB_CDP_CNTL, cdp);
++	if (ubwc)
++		rwr(rot, ROT_WB_UBWC_ERROR_STATUS, UBWC_ERROR_CLEAR);
+ 
+ 	rwr(rot, ROTTOP_DNSC, 0);
+ 	rwr(rot, ROTTOP_OP_MODE,
+@@ -560,16 +772,14 @@ static int rot_run(struct dpu_hw_rotator *rot, const struct msm_format *fmt,
+ 	if (rot->on_start)
+ 		rot->on_start(rot->on_start_data);
+ 
+-
+ 	if (rot_irq_ok(rot)) {
+ 		ret = wait_for_completion_timeout(&rot->job_done,
+-						  msecs_to_jiffies(300))
++						  msecs_to_jiffies(ROT_TIMEOUT_MS))
+ 		      ? 0 : -ETIMEDOUT;
+ 		if (cpu_latency_qos_request_active(&rot->qos))
+ 			cpu_latency_qos_remove_request(&rot->qos);
+ 		intr = ret ? rrd(rot, ROTTOP_INTR_STATUS) : ROT_DONE_MASK;
+ 		if (ret) {
+-
+ 			rwr(rot, ROTTOP_INTR_EN, 0);
+ 			rot->job_pending = false;
+ 
+@@ -582,12 +792,16 @@ static int rot_run(struct dpu_hw_rotator *rot, const struct msm_format *fmt,
+ 	} else {
+ 		ret = readl_relaxed_poll_timeout(rot->base + ROTTOP_INTR_STATUS,
+ 						 intr, intr & ROT_DONE_MASK,
+-						 100, 300000);
++						 50, ROT_TIMEOUT_MS * 1000);
+ 	}
+ 	status = rrd(rot, ROTTOP_STATUS);
+-	if (ret || (status & (ROT_ERROR_BIT | ROT_BUSY_BIT))) {
+-		pr_err("dpu_hw_rotator: %s (status %#x intr %#x)\n",
+-		       ret ? "timeout" : "error", status, intr);
++	if (ubwc)
++		ubwc_err = (rrd(rot, ROT_SSPP_UBWC_ERROR_STATUS) |
++			    rrd(rot, ROT_WB_UBWC_ERROR_STATUS)) &
++			   ~UBWC_ERROR_CLEAR;
++	if (ret || (status & (ROT_ERROR_BIT | ROT_BUSY_BIT)) || ubwc_err) {
++		pr_err("dpu_hw_rotator: %s (status %#x intr %#x ubwc %#x)\n",
++		       ret ? "timeout" : "error", status, intr, ubwc_err);
+ 		rot_reset(rot);
+ 		ret = ret ? ret : -EIO;
+ 	}
+@@ -600,23 +814,25 @@ static int rot_run(struct dpu_hw_rotator *rot, const struct msm_format *fmt,
+ int dpu_hw_rotator_rotate(struct dpu_hw_rotator *rot,
+ 			  const struct msm_format *fmt,
+ 			  const struct dpu_hw_fmt_layout *src,
++			  const struct drm_rect *crop,
+ 			  const struct dpu_hw_fmt_layout *dst,
+ 			  u32 rotation, u32 fps)
+ {
+ 	int ret;
+ 
+ 	mutex_lock(&rot->job_lock);
+-	ret = rot_run(rot, fmt, src, dst, rotation, fps);
++	ret = rot_run(rot, fmt, src, crop, dst, rotation, fps);
+ 	mutex_unlock(&rot->job_lock);
+ 	return ret;
+ }
+ 
+ struct dpu_rot_job {
+-	struct work_struct work;
++	struct kthread_work work;
+ 	struct dpu_hw_rotator *rot;
+ 	struct drm_framebuffer *fb;
+ 	const struct msm_format *fmt;
+ 	struct dpu_hw_fmt_layout src;
++	struct drm_rect crop;
+ 	struct dpu_hw_fmt_layout dst;
+ 	u32 rotation;
+ 	u32 fps;
+@@ -689,6 +905,35 @@ static s64 rot_next_frame_us(struct drm_crtc *crtc)
+ 	return ktime_us_delta(last, now);
+ }
+ 
++static bool rot_can_race(struct dpu_rot_job *job)
++{
++	struct dpu_hw_rotator *rot = job->rot;
++	u32 cw = drm_rect_width(&job->crop);
++	u32 ch = drm_rect_height(&job->crop);
++	u32 op_mode = rot_src_op_mode(job->rotation,
++				      MSM_FORMAT_IS_UBWC(job->fmt));
++	unsigned long clk_rate;
++	u64 scanout_px_rate;
++
++	if (!dpu_rot_race || !job->crtc)
++		return false;
++	/* SRC_OP_FLIP_UD writes bottom-up while DPU SSPP scans top-down. */
++	if (op_mode & SRC_OP_FLIP_UD)
++		return false;
++	if (rot_next_frame_us(job->crtc) < ROT_RACE_MIN_US)
++		return false;
++
++	clk_rate = rot_calc_clk_rate(cw, ch, job->fps);
++	if (rot_has_opp(rot))
++		clk_rate = clamp(clk_rate, rot->opp_min, rot->opp_max);
++	else if (!clk_rate && rot->core_clk)
++		clk_rate = clk_get_rate(rot->core_clk);
++
++	scanout_px_rate = div_u64((u64)job->dst.width * job->dst.height *
++				  max(job->fps, 30U) * 12, 10);
++	return (u64)clk_rate * 3 / 2 > scanout_px_rate;
++}
++
+ static void rot_job_started(void *data)
+ {
+ 	struct dpu_rot_job *job = data;
+@@ -697,7 +942,7 @@ static void rot_job_started(void *data)
+ 		dma_fence_signal(&job->scanout);
+ }
+ 
+-static void rot_job_work(struct work_struct *work)
++static void rot_job_work(struct kthread_work *work)
+ {
+ 	struct dpu_rot_job *job = container_of(work, struct dpu_rot_job, work);
+ 	struct dpu_hw_rotator *rot = job->rot;
+@@ -710,18 +955,21 @@ static void rot_job_work(struct work_struct *work)
+ 	mutex_lock(&rot->job_lock);
+ 	rot->on_start_data = job;
+ 	rot->on_start = rot_job_started;
+-	/* a job that will race needs no more than the lowest OPP; one that can't gets the fast clock */
+-	rot->race_job = dpu_rot_race && job->crtc &&
+-			rot_next_frame_us(job->crtc) >= ROT_RACE_MIN_US;
+-	ret = rot_run(rot, job->fmt, &job->src, &job->dst, job->rotation, job->fps);
++	rot->race_job = rot_can_race(job);
++	ret = rot_run(rot, job->fmt, &job->src, &job->crop, &job->dst,
++		      job->rotation, job->fps);
+ 	rot->race_job = false;
+ 	rot->on_start = NULL;
+ 	mutex_unlock(&rot->job_lock);
+ 	pm_runtime_put_sync(dev);
+ done:
++	if (!dma_fence_is_signaled(&job->scanout)) {
++		if (ret)
++			dma_fence_set_error(&job->scanout, ret);
++		dma_fence_signal(&job->scanout);
++	}
+ 	if (ret)
+-		dma_fence_set_error(&job->fence, -EIO);
+-	dma_fence_signal(&job->scanout);
++		dma_fence_set_error(&job->fence, ret);
+ 	dma_fence_signal(&job->fence);
+ 	dma_fence_put(job->in_fence);
+ 	msm_framebuffer_cleanup(job->fb, false);
+@@ -734,11 +982,12 @@ static void rot_job_in_fence_cb(struct dma_fence *f, struct dma_fence_cb *cb)
+ {
+ 	struct dpu_rot_job *job = container_of(cb, struct dpu_rot_job, cb);
+ 
+-	queue_work(job->rot->wq, &job->work);
++	kthread_queue_work(job->rot->worker, &job->work);
+ }
+ 
+ struct dma_fence *dpu_hw_rotator_queue(struct dpu_hw_rotator *rot,
+ 				       struct drm_framebuffer *fb,
++				       const struct drm_rect *crop,
+ 				       struct dma_fence *in_fence,
+ 				       const struct dpu_hw_fmt_layout *dst,
+ 				       u32 rotation, u32 fps,
+@@ -747,7 +996,7 @@ struct dma_fence *dpu_hw_rotator_queue(struct dpu_hw_rotator *rot,
+ {
+ 	struct dpu_rot_job *job;
+ 
+-	if (!rot->wq)
++	if (!rot->worker)
+ 		return NULL;
+ 
+ 	job = kzalloc(sizeof(*job), GFP_KERNEL);
+@@ -769,13 +1018,21 @@ struct dma_fence *dpu_hw_rotator_queue(struct dpu_hw_rotator *rot,
+ 	job->rot = rot;
+ 	job->fb = fb;
+ 	job->fmt = msm_framebuffer_format(fb);
++	if (crop) {
++		job->crop = *crop;
++	} else {
++		job->crop.x1 = 0;
++		job->crop.y1 = 0;
++		job->crop.x2 = fb->width;
++		job->crop.y2 = fb->height;
++	}
+ 	job->dst = *dst;
+ 	job->rotation = rotation;
+ 	job->fps = fps;
+ 	job->in_fence = in_fence;
+ 	job->crtc = crtc;
+ 	spin_lock_init(&job->lock);
+-	INIT_WORK(&job->work, rot_job_work);
++	kthread_init_work(&job->work, rot_job_work);
+ 	/* one job reference per fence; the worker holds a reference on each */
+ 	kref_init(&job->ref);
+ 	dma_fence_init(&job->fence, &rot_fence_ops, &job->lock,
+@@ -790,7 +1047,7 @@ struct dma_fence *dpu_hw_rotator_queue(struct dpu_hw_rotator *rot,
+ 
+ 	if (!in_fence || dma_fence_add_callback(in_fence, &job->cb,
+ 						rot_job_in_fence_cb))
+-		queue_work(rot->wq, &job->work);
++		kthread_queue_work(rot->worker, &job->work);
+ 
+ 	return &job->fence;
+ }
+@@ -799,12 +1056,20 @@ static void rot_release(void *data)
+ {
+ 	struct dpu_hw_rotator *rot = data;
+ 
+-	if (rot->wq)
+-		destroy_workqueue(rot->wq);
++	if (rot->worker)
++		kthread_destroy_worker(rot->worker);
+ 	cancel_delayed_work_sync(&rot->bw_idle);
+ 	cancel_delayed_work_sync(&rot->opp_idle);
+ 	if (rot->clk_on)
+ 		clk_disable_unprepare(rot->rot_clk);
++	rot->clk_on = false;
++	rot->clk_rate = 0;
++	if (rot->opp_max)
++		dev_pm_opp_set_rate(rot->dev, 0);
++	if (rot->rpm_active) {
++		pm_runtime_put_sync(rot->dev);
++		rot->rpm_active = false;
++	}
+ 	clk_put(rot->rot_clk);
+ 	icc_put(rot->mem_path);
+ 	put_device(rot->dev);
+@@ -813,13 +1078,16 @@ static void rot_release(void *data)
+ struct dpu_hw_rotator *dpu_hw_rotator_init(struct drm_device *dev,
+ 					   struct dpu_kms *dpu_kms)
+ {
++	const struct of_device_id *match;
+ 	struct dpu_hw_rotator *rot;
+ 	struct device_node *np;
+ 	struct platform_device *pdev;
+ 	struct resource res;
++	int hbb_bit;
+ 	int ret;
+ 
+-	np = of_find_matching_node(NULL, dpu_hw_rotator_of_match);
++	np = of_find_matching_node_and_match(NULL, dpu_hw_rotator_of_match,
++					     &match);
+ 	if (!np)
+ 		return NULL;
+ 	if (!of_device_is_available(np)) {
+@@ -832,6 +1100,7 @@ struct dpu_hw_rotator *dpu_hw_rotator_init(struct drm_device *dev,
+ 		ret = -ENOMEM;
+ 		goto put_node;
+ 	}
++	rot->cfg = match ? match->data : NULL;
+ 	rot->dpu_kms = dpu_kms;
+ 	mutex_init(&rot->bw_lock);
+ 	mutex_init(&rot->job_lock);
+@@ -877,18 +1146,20 @@ struct dpu_hw_rotator *dpu_hw_rotator_init(struct drm_device *dev,
+ 		}
+ 	}
+ 
+-
+-	rot_clk_set_rate(rot, false);
++	if (rot_has_opp(rot) && !rot->rpm_active)
++		rot->rpm_active = !pm_runtime_resume_and_get(rot->dev);
++	rot_clk_set_rate(rot, 0);
+ 	ret = clk_prepare_enable(rot->rot_clk);
+ 	if (ret)
+ 		goto put_node;
+ 	rot->clk_on = true;
+ 	rot->hw_version = rrd(rot, ROTTOP_HW_VERSION);
+ 	rot->has_ubwc = rrd(rot, ROTTOP_UBWC_DEC_VERSION) != 0;
+-	rot->hbb = dpu_kms->mdss->highest_bank_bit - 13;
++	hbb_bit = dpu_kms->mdss->highest_bank_bit;
++	if (hbb_bit < 13 && rot->cfg)
++		hbb_bit = rot->cfg->default_hbb;
++	rot->hbb = hbb_bit >= 13 ? (u32)(hbb_bit - 13) : 0;
+ 	rot_reset(rot);
+-	rot_sid_setup(rot);
+-	rot_vbif_setup(rot);
+ 
+ 	init_completion(&rot->job_done);
+ 	rot->irq = of_irq_get(np, 0);
+@@ -897,16 +1168,20 @@ struct dpu_hw_rotator *dpu_hw_rotator_init(struct drm_device *dev,
+ 			     "dpu-rotator", rot))
+ 		rot->irq = 0;
+ 
+-	rot->wq = alloc_ordered_workqueue("dpu_rotator", WQ_HIGHPRI);
+-	if (!rot->wq) {
+-		ret = -ENOMEM;
++	rot->worker = kthread_run_worker(0, "dpu_rotator");
++	if (IS_ERR(rot->worker)) {
++		ret = PTR_ERR(rot->worker);
++		rot->worker = NULL;
+ 		goto put_node;
+ 	}
++	sched_set_fifo_low(rot->worker->task);
++
+ 	rot->fence_context = dma_fence_context_alloc(1);
+ 	rot->scanout_context = dma_fence_context_alloc(1);
+ 
+-	DRM_DEV_INFO(dev->dev, "dpu rotator %#x ubwc %d vbif %d sid %d\n",
+-		     rot->hw_version, rot->has_ubwc, !!rot->vbif, !!rot->sid);
++	DRM_DEV_INFO(dev->dev, "dpu rotator %#x ubwc %d hbb %u vbif %d sid %d\n",
++		     rot->hw_version, rot->has_ubwc, rot->hbb,
++		     !!rot->vbif, !!rot->sid);
+ 	of_node_put(np);
+ 	return rot;
+ 
+@@ -930,16 +1205,11 @@ static int dpu_hw_rotator_probe(struct platform_device *pdev)
+ 	return devm_pm_runtime_enable(dev);
+ }
+ 
+-static const struct of_device_id dpu_hw_rotator_stub_match[] = {
+-	{ .compatible = "qcom,sm8250-sde-rotator" },
+-	{ }
+-};
+-
+ struct platform_driver dpu_hw_rotator_driver = {
+ 	.probe = dpu_hw_rotator_probe,
+ 	.driver = {
+ 		.name = "dpu_sde_rotator",
+-		.of_match_table = dpu_hw_rotator_stub_match,
++		.of_match_table = dpu_hw_rotator_of_match,
+ 		.suppress_bind_attrs = true,
+ 	},
+ };
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_rotator.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_rotator.h
+index a898e96..01770e2 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_rotator.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_rotator.h
+@@ -4,32 +4,36 @@
+ 
+ #include <linux/atomic.h>
+ #include <linux/completion.h>
++#include <linux/io.h>
++#include <linux/kthread.h>
+ #include <linux/mutex.h>
++#include <linux/pm_qos.h>
+ #include <linux/workqueue.h>
+-#include <linux/io.h>
+ 
+ struct clk;
+-struct drm_crtc;
++struct dma_fence;
+ struct dpu_hw_fmt_layout;
+ struct dpu_kms;
++struct dpu_rot_cfg;
++struct drm_crtc;
+ struct drm_device;
+ struct drm_framebuffer;
+-struct dma_fence;
++struct drm_rect;
+ struct icc_path;
+ struct msm_format;
+ struct platform_driver;
+-struct workqueue_struct;
+ 
+ struct dpu_hw_rotator {
+ 	void __iomem *base;
+ 	void __iomem *vbif;
+ 	void __iomem *sid;
++	const struct dpu_rot_cfg *cfg;
+ 	struct dpu_kms *dpu_kms;
+ 	struct clk *rot_clk;
+ 	struct clk *core_clk;
+ 	struct icc_path *mem_path;
+ 	struct device *dev;
+-	unsigned long opp_min, opp_max;
++	unsigned long opp_min, opp_max, clk_rate;
+ 	struct delayed_work opp_idle;
+ 	bool rpm_active;
+ 	bool clk_on;
+@@ -39,7 +43,7 @@ struct dpu_hw_rotator {
+ 	u64 bw;
+ 	/* one job on the hardware at a time: queued jobs and the sync fallback */
+ 	struct mutex job_lock;
+-	struct workqueue_struct *wq;
++	struct kthread_worker *worker;
+ 	u64 fence_context;
+ 	atomic64_t fence_seqno;
+ 	u64 scanout_context;
+@@ -49,6 +53,7 @@ struct dpu_hw_rotator {
+ 	bool race_job;
+ 	u32 hw_version;
+ 	u32 hbb;
++	u32 ot_lim;
+ 	bool has_ubwc;
+ 
+ 	int irq;
+@@ -68,11 +73,13 @@ int dpu_hw_rotator_dst_layout(const struct msm_format *fmt, u32 width,
+ int dpu_hw_rotator_rotate(struct dpu_hw_rotator *rot,
+ 			  const struct msm_format *fmt,
+ 			  const struct dpu_hw_fmt_layout *src,
++			  const struct drm_rect *crop,
+ 			  const struct dpu_hw_fmt_layout *dst,
+ 			  u32 rotation, u32 fps);
+ 
+ struct dma_fence *dpu_hw_rotator_queue(struct dpu_hw_rotator *rot,
+ 				       struct drm_framebuffer *fb,
++				       const struct drm_rect *crop,
+ 				       struct dma_fence *in_fence,
+ 				       const struct dpu_hw_fmt_layout *dst,
+ 				       u32 rotation, u32 fps,
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+index 2dcd914..5c9b163 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c
+@@ -1265,10 +1265,18 @@ static int dpu_plane_atomic_check(struct drm_plane *plane,
+ 	 * plane than the one used previously.
+ 	 */
+ 	if (!old_plane_state || !old_plane_state->fb ||
++	    !old_plane_state->visible ||
++	    old_plane_state->src_x != plane_state->src_x ||
++	    old_plane_state->src_y != plane_state->src_y ||
+ 	    old_plane_state->src_w != plane_state->src_w ||
+ 	    old_plane_state->src_h != plane_state->src_h ||
++	    old_plane_state->crtc_x != plane_state->crtc_x ||
++	    old_plane_state->crtc_y != plane_state->crtc_y ||
+ 	    old_plane_state->crtc_w != plane_state->crtc_w ||
+ 	    old_plane_state->crtc_h != plane_state->crtc_h ||
++	    old_plane_state->rotation != plane_state->rotation ||
++	    old_plane_state->fb->width != plane_state->fb->width ||
++	    old_plane_state->fb->height != plane_state->fb->height ||
+ 	    msm_framebuffer_format(old_plane_state->fb) !=
+ 	    msm_framebuffer_format(plane_state->fb))
+ 		crtc_state->planes_changed = true;
+@@ -1346,11 +1354,12 @@ static int dpu_plane_virtual_assign_resources(struct drm_crtc *crtc,
+ 	pstate->needs_rotate = false;
+ 	reqs.luts = dpu_plane_get_luts(state, plane_state, &igc, &lut3d);
+ 	ret = dpu_plane_rot_check(plane, plane_state, crtc_state, global_state,
+-				  crtc, dpu_kms->catalog, reqs.luts);
++				  crtc, dpu_kms->catalog, NULL, reqs.luts);
+ 	if (ret < 0)
+ 		return ret;
+ 	if (ret) {
+-		if (_dpu_plane_calc_clk(&crtc_state->mode, &pstate->pipe_cfg[0]) >
++		if (_dpu_plane_calc_clk(&crtc_state->adjusted_mode,
++					&pstate->pipe_cfg[0]) >
+ 		    dpu_kms->perf.max_core_clk_rate)
+ 			return -E2BIG;
+ 		return 0;
+@@ -1404,13 +1413,34 @@ static int dpu_plane_assign_resources(struct drm_crtc *crtc,
+ 	struct dpu_sw_pipe *r_pipe = &pstate->pipe[1];
+ 	struct dpu_sw_pipe_cfg *pipe_cfg = &pstate->pipe_cfg[0];
+ 	struct dpu_sw_pipe_cfg *r_pipe_cfg = &pstate->pipe_cfg[1];
++	struct drm_property_blob *igc, *lut3d;
+ 	struct dpu_plane *pdpu = to_dpu_plane(plane);
+-	int ret;
++	bool luts;
++	int i, ret;
++
++	for (i = 0; i < PIPES_PER_PLANE; i++)
++		pstate->pipe[i].sspp = NULL;
++
++	if (!plane_state->fb)
++		return -EINVAL;
+ 
+ 	pipe->sspp = dpu_rm_get_sspp(&dpu_kms->rm, pdpu->pipe);
+ 	if (!pipe->sspp)
+ 		return -EINVAL;
+ 
++	pstate->needs_rotate = false;
++	luts = dpu_plane_get_luts(state, plane_state, &igc, &lut3d);
++	ret = dpu_plane_rot_check(plane, plane_state, crtc_state, global_state,
++				  crtc, dpu_kms->catalog, pipe->sspp, luts);
++	if (ret < 0)
++		return ret;
++	if (ret) {
++		if (_dpu_plane_calc_clk(&crtc_state->adjusted_mode, pipe_cfg) >
++		    dpu_kms->perf.max_core_clk_rate)
++			return -E2BIG;
++		return 0;
++	}
++
+ 	ret = dpu_plane_split(plane, plane_state, crtc_state);
+ 	if (ret)
+ 		return ret;
+@@ -1524,8 +1554,10 @@ void dpu_plane_flush(struct drm_plane *plane)
+ 	}
+ 
+ 	/* flag h/w flush complete */
+-	if (plane->state)
++	if (plane->state) {
++		dpu_plane_rot_flush(plane);
+ 		pstate->pending = false;
++	}
+ }
+ 
+ /**
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.h
+index 8e45bde..6145eb9 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane.h
+@@ -45,6 +45,7 @@ struct dpu_plane_state {
+ 	bool needs_dirtyfb;
+ 
+ 	bool needs_rotate;
++	struct drm_rect rot_src;
+ 	u32 rot_dst_iova;
+ 	unsigned int rot_idx;
+ 	struct dpu_plane_rot_bufs *rot_bufs;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane_rot.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane_rot.c
+index 42d4d65..c6084b3 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane_rot.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane_rot.c
+@@ -23,14 +23,23 @@
+ 
+ #define MAX_UPSCALE_RATIO	20
+ #define MAX_DOWNSCALE_RATIO	4
++#define DPU_ROT_MAX_LINEWIDTH	4096
++#define DPU_ROT_SCRATCH_BUFS	3
+ 
+ struct dpu_plane_rot_bufs {
+ 	struct kref ref;
+ 	struct drm_gpuvm *vm;
+-	struct drm_gem_object *bo[3];
+-	u64 iova[3];
+-
+-	struct dma_fence *fence[3];
++	struct drm_gem_object *bo[DPU_ROT_SCRATCH_BUFS];
++	u64 iova[DPU_ROT_SCRATCH_BUFS];
++
++	struct dma_fence *fence[DPU_ROT_SCRATCH_BUFS];
++	bool valid[DPU_ROT_SCRATCH_BUFS];
++	int last_valid_idx;
++	int scanout_idx;
++	u32 valid_w;
++	u32 valid_h;
++	u32 valid_fmt;
++	bool valid_ubwc;
+ 	size_t sz;
+ };
+ 
+@@ -42,7 +51,7 @@ static struct dpu_kms *dpu_plane_rot_kms(struct drm_plane *plane)
+ }
+ 
+ static bool dpu_plane_rot_needed(struct dpu_kms *dpu_kms,
+-				     struct drm_plane_state *state)
++				 struct drm_plane_state *state)
+ {
+ 	if (!(state->rotation & (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270)))
+ 		return false;
+@@ -74,7 +83,7 @@ static void dpu_plane_rot_bufs_release(struct kref *ref)
+ 		container_of(ref, struct dpu_plane_rot_bufs, ref);
+ 	int i;
+ 
+-	for (i = 0; i < 3; i++) {
++	for (i = 0; i < DPU_ROT_SCRATCH_BUFS; i++) {
+ 		if (bufs->fence[i]) {
+ 			dma_fence_wait(bufs->fence[i], false);
+ 			dma_fence_put(bufs->fence[i]);
+@@ -117,8 +126,10 @@ static int dpu_plane_rot_alloc(struct drm_plane *plane,
+ 		return -ENOMEM;
+ 	kref_init(&bufs->ref);
+ 	bufs->vm = dpu_kms->base.vm;
++	bufs->last_valid_idx = -1;
++	bufs->scanout_idx = -1;
+ 
+-	for (i = 0; i < 3; i++) {
++	for (i = 0; i < DPU_ROT_SCRATCH_BUFS; i++) {
+ 		bufs->bo[i] = msm_gem_new(plane->dev, sz, MSM_BO_WC, NULL);
+ 		if (IS_ERR(bufs->bo[i])) {
+ 			ret = PTR_ERR(bufs->bo[i]);
+@@ -141,23 +152,59 @@ err:
+ 	return ret;
+ }
+ 
++static int dpu_plane_rot_check_crop(const struct drm_framebuffer *fb,
++				    const struct msm_format *fmt,
++				    const struct drm_rect *crop)
++{
++	int crop_w = drm_rect_width(crop);
++	int crop_h = drm_rect_height(crop);
++
++	if (crop->x1 < 0 || crop->y1 < 0 ||
++	    crop->x2 > fb->width || crop->y2 > fb->height ||
++	    crop_w < 1 || crop_h < 1)
++		return -EINVAL;
++
++	if (crop_w > DPU_ROT_MAX_LINEWIDTH || crop_h > DPU_ROT_MAX_LINEWIDTH)
++		return -E2BIG;
++
++	if (MSM_FORMAT_IS_UBWC(fmt)) {
++		u32 tile_w = fmt->tile_width ? fmt->tile_width : 16;
++		u32 tile_h = fmt->tile_height ? fmt->tile_height : 4;
++		u32 macro_w = tile_w * 4;
++		u32 macro_h = tile_h * 4;
++
++		if ((crop->x1 % macro_w) || (crop->y1 % macro_h))
++			return -EINVAL;
++		if ((crop->x2 != fb->width && (crop_w % tile_w)) ||
++		    (crop->y2 != fb->height && (crop_h % tile_h)))
++			return -EINVAL;
++	}
++
++	return 0;
++}
++
+ static int dpu_plane_rot_check_geometry(struct drm_plane_state *new_plane_state,
+ 					const struct drm_crtc_state *crtc_state,
+ 					const struct dpu_mdss_cfg *catalog)
+ {
+ 	struct dpu_plane_state *pstate = to_dpu_plane_state(new_plane_state);
+ 	struct drm_framebuffer *fb = new_plane_state->fb;
++	const struct msm_format *fmt = msm_framebuffer_format(fb);
+ 	struct dpu_sw_pipe_cfg *pipe_cfg = &pstate->pipe_cfg[0];
+ 	struct dpu_sw_pipe_cfg *r_pipe_cfg = &pstate->pipe_cfg[1];
+ 	struct dpu_hw_sspp *sspp = pstate->pipe[0].sspp;
+ 	const struct dpu_sspp_sub_blks *sblk = sspp->cap->sblk;
+ 	int min_scale = FRAC_16_16(1, MAX_UPSCALE_RATIO);
+ 	int max_scale = MAX_DOWNSCALE_RATIO << 16;
+-	u32 rot_w = fb->height;
++	struct drm_rect crop;
++	u32 rot_w, rot_h;
+ 	u32 linewidth;
+-	struct drm_rect src;
+ 	int ret;
+ 
++	if ((new_plane_state->src_x | new_plane_state->src_y |
++	     new_plane_state->src_w | new_plane_state->src_h) & 0xffff)
++		return -EINVAL;
++
+ 	ret = drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
+ 						  min_scale, max_scale, true, true);
+ 	if (ret)
+@@ -166,6 +213,15 @@ static int dpu_plane_rot_check_geometry(struct drm_plane_state *new_plane_state,
+ 	if (!new_plane_state->visible)
+ 		return 0;
+ 
++	if ((new_plane_state->src.x1 | new_plane_state->src.y1 |
++	     new_plane_state->src.x2 | new_plane_state->src.y2) & 0xffff)
++		return -EINVAL;
++
++	drm_rect_fp_to_int(&crop, &new_plane_state->src);
++	ret = dpu_plane_rot_check_crop(fb, fmt, &crop);
++	if (ret)
++		return ret;
++
+ 	pstate->stage = DPU_STAGE_0 + pstate->base.normalized_zpos;
+ 	if (pstate->stage >= catalog->caps->max_mixer_blendstages) {
+ 		DPU_ERROR("> %d plane stages assigned\n",
+@@ -173,29 +229,25 @@ static int dpu_plane_rot_check_geometry(struct drm_plane_state *new_plane_state,
+ 		return -EINVAL;
+ 	}
+ 
++	rot_w = drm_rect_height(&crop);
++	rot_h = drm_rect_width(&crop);
+ 	if (rot_w > catalog->caps->max_linewidth) {
+ 		pr_info_ratelimited("dpu rotator: reject - rot_w %u > linewidth %u\n",
+ 				    rot_w, catalog->caps->max_linewidth);
+ 		return -E2BIG;
+ 	}
+ 
+-	/*
+-	 * The rotator turns the whole framebuffer; the pipe fetches the part of
+-	 * the turned buffer the plane shows, which is the clipped source turned
+-	 * the same way. Fetching all of it into a clipped destination squeezed a
+-	 * plane at the screen's edge, and its fetch bandwidth failed the
+-	 * performance check.
+-	 */
+-	src = new_plane_state->src;
+-	drm_rect_rotate(&src, fb->width << 16, fb->height << 16,
+-			new_plane_state->rotation);
+-	drm_rect_fp_to_int(&pipe_cfg->src_rect, &src);
++	pstate->rot_src = crop;
++	pipe_cfg->src_rect.x1 = 0;
++	pipe_cfg->src_rect.y1 = 0;
++	pipe_cfg->src_rect.x2 = rot_w;
++	pipe_cfg->src_rect.y2 = rot_h;
+ 	pipe_cfg->dst_rect = new_plane_state->dst;
+ 	pipe_cfg->rotation = 0;
+ 
+ 	if (!(sblk->scaler_blk.len && sspp->ops.setup_scaler) &&
+-	    (drm_rect_width(&pipe_cfg->src_rect) != drm_rect_width(&pipe_cfg->dst_rect) ||
+-	     drm_rect_height(&pipe_cfg->src_rect) != drm_rect_height(&pipe_cfg->dst_rect))) {
++	    (rot_w != drm_rect_width(&pipe_cfg->dst_rect) ||
++	     rot_h != drm_rect_height(&pipe_cfg->dst_rect))) {
+ 		pr_info_ratelimited("dpu rotator: reject - non-scaler " DRM_RECT_FMT " != dst " DRM_RECT_FMT "\n",
+ 				    DRM_RECT_ARG(&pipe_cfg->src_rect),
+ 				    DRM_RECT_ARG(&pipe_cfg->dst_rect));
+@@ -205,10 +257,10 @@ static int dpu_plane_rot_check_geometry(struct drm_plane_state *new_plane_state,
+ 	/* one pipe fetches it; a scaled fetch may have a narrower limit */
+ 	linewidth = catalog->caps->max_linewidth;
+ 	if (catalog->caps->max_linewidth_scaling &&
+-	    (drm_rect_width(&pipe_cfg->src_rect) != drm_rect_width(&pipe_cfg->dst_rect) ||
+-	     drm_rect_height(&pipe_cfg->src_rect) != drm_rect_height(&pipe_cfg->dst_rect)))
++	    (rot_w != drm_rect_width(&pipe_cfg->dst_rect) ||
++	     rot_h != drm_rect_height(&pipe_cfg->dst_rect)))
+ 		linewidth = min(linewidth, catalog->caps->max_linewidth_scaling);
+-	if (drm_rect_width(&pipe_cfg->src_rect) > linewidth)
++	if (rot_w > linewidth)
+ 		return -E2BIG;
+ 
+ 	memset(r_pipe_cfg, 0, sizeof(*r_pipe_cfg));
+@@ -231,7 +283,8 @@ int dpu_plane_rot_check(struct drm_plane *plane,
+ 			const struct drm_crtc_state *crtc_state,
+ 			struct dpu_global_state *global_state,
+ 			struct drm_crtc *crtc,
+-			const struct dpu_mdss_cfg *catalog, bool luts)
++			const struct dpu_mdss_cfg *catalog,
++			struct dpu_hw_sspp *fixed_sspp, bool luts)
+ {
+ 	struct dpu_kms *dpu_kms = dpu_plane_rot_kms(plane);
+ 	struct dpu_plane_state *pstate = to_dpu_plane_state(plane_state);
+@@ -247,23 +300,36 @@ int dpu_plane_rot_check(struct drm_plane *plane,
+ 		return 0;
+ 	if (!crtc_state)
+ 		return 0;
+-	if (!dpu_plane_rot_needed(dpu_kms, plane_state))
+-		return (plane_state->rotation & (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270)) ? -EINVAL : 0;
++	if (!dpu_plane_rot_needed(dpu_kms, plane_state)) {
++		if ((plane_state->rotation & (DRM_MODE_ROTATE_90 | DRM_MODE_ROTATE_270)) &&
++		    (!fixed_sspp ||
++		     !(fixed_sspp->cap->features & BIT(DPU_SSPP_INLINE_ROTATION))))
++			return -EINVAL;
++		return 0;
++	}
+ 
+-	/*
+-	 * Scaled when the turned source and the CRTC rect differ in size. The
+-	 * dst rect is not clipped for this commit yet, and clipping keeps the
+-	 * scale, so a plane at the screen's edge needs no scaler for it.
+-	 */
+-	reqs.yuv = false;
+-	reqs.scale = (plane_state->src_h >> 16 != plane_state->crtc_w) ||
+-		     (plane_state->src_w >> 16 != plane_state->crtc_h);
+-	reqs.rot90 = false;
+-	reqs.luts = luts;
+-	pstate->pipe[0].sspp = dpu_rm_reserve_sspp(&dpu_kms->rm, global_state,
+-						   crtc, &reqs);
+-	if (!pstate->pipe[0].sspp)
+-		return -EINVAL;
++	if (fixed_sspp) {
++		if (luts && !dpu_hw_sspp_has_luts(fixed_sspp))
++			return -EINVAL;
++		pstate->pipe[0].sspp = fixed_sspp;
++	} else {
++		/*
++		 * Scaled when the turned source and the CRTC rect differ in
++		 * size. The dst rect is not clipped for this commit yet, and
++		 * clipping keeps the scale, so a plane at the screen's edge
++		 * needs no scaler for it.
++		 */
++		reqs.yuv = false;
++		reqs.scale = (plane_state->src_h >> 16 != plane_state->crtc_w) ||
++			     (plane_state->src_w >> 16 != plane_state->crtc_h);
++		reqs.rot90 = false;
++		reqs.luts = luts;
++		pstate->pipe[0].sspp = dpu_rm_reserve_sspp(&dpu_kms->rm,
++							   global_state, crtc,
++							   &reqs);
++		if (!pstate->pipe[0].sspp)
++			return -EINVAL;
++	}
+ 
+ 	ret = dpu_plane_rot_check_geometry(plane_state, crtc_state, catalog);
+ 
+@@ -277,14 +343,24 @@ int dpu_plane_rot_prepare(struct drm_plane *plane,
+ 	struct dpu_plane_state *pstate = to_dpu_plane_state(new_state);
+ 	struct drm_framebuffer *fb = new_state->fb;
+ 	const struct msm_format *fmt = msm_framebuffer_format(fb);
+-	/* the slot after the last committed one, which the state was copied from */
+-	unsigned int idx = (pstate->rot_idx + 1) % 3;
++	u32 rot_w = drm_rect_height(&pstate->rot_src);
++	u32 rot_h = drm_rect_width(&pstate->rot_src);
++	unsigned int idx;
+ 	struct dpu_plane_rot_bufs *bufs;
+ 	struct dpu_hw_fmt_layout dst;
+ 	struct dma_fence *done, *scanout = NULL;
+ 	int ret;
+ 
+-	ret = dpu_hw_rotator_dst_layout(fmt, fb->height, fb->width, 0, &dst);
++	if (!rot_w || !rot_h) {
++		pstate->rot_src.x1 = 0;
++		pstate->rot_src.y1 = 0;
++		pstate->rot_src.x2 = fb->width;
++		pstate->rot_src.y2 = fb->height;
++		rot_w = fb->height;
++		rot_h = fb->width;
++	}
++
++	ret = dpu_hw_rotator_dst_layout(fmt, rot_w, rot_h, 0, &dst);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -295,6 +371,10 @@ int dpu_plane_rot_prepare(struct drm_plane *plane,
+ 	}
+ 
+ 	bufs = pstate->rot_bufs;
++	/* Async flips can cycle all 3 slots within one vblank before flush. */
++	idx = (pstate->rot_idx + 1) % DPU_ROT_SCRATCH_BUFS;
++	if (idx == READ_ONCE(bufs->scanout_idx))
++		idx = (idx + 1) % DPU_ROT_SCRATCH_BUFS;
+ 	pstate->rot_idx = idx;
+ 
+ 	/*
+@@ -307,11 +387,13 @@ int dpu_plane_rot_prepare(struct drm_plane *plane,
+ 		dma_fence_put(bufs->fence[idx]);
+ 		bufs->fence[idx] = NULL;
+ 	}
++	bufs->valid[idx] = false;
+ 
+-	dpu_hw_rotator_dst_layout(fmt, fb->height, fb->width,
++	dpu_hw_rotator_dst_layout(fmt, rot_w, rot_h,
+ 				  (u32)bufs->iova[idx], &dst);
+-	done = dpu_hw_rotator_queue(dpu_kms->rotator, fb, new_state->fence,
+-				    &dst, new_state->rotation,
++	done = dpu_hw_rotator_queue(dpu_kms->rotator, fb, &pstate->rot_src,
++				    new_state->fence, &dst,
++				    new_state->rotation,
+ 				    dpu_plane_rot_fps(new_state),
+ 				    new_state->crtc, &scanout);
+ 	if (done) {
+@@ -324,6 +406,27 @@ int dpu_plane_rot_prepare(struct drm_plane *plane,
+ 	return 0;
+ }
+ 
++static bool dpu_plane_rot_fallback_prev(struct drm_plane *plane,
++					struct dpu_plane_state *pstate,
++					struct dpu_plane_rot_bufs *bufs,
++					const struct msm_format *fmt,
++					u32 rot_w, u32 rot_h)
++{
++	int prev = bufs->last_valid_idx;
++
++	if (prev >= 0 && prev < DPU_ROT_SCRATCH_BUFS && bufs->valid[prev] &&
++	    !dpu_hw_rotator_dst_layout(fmt, rot_w, rot_h,
++				       (u32)bufs->iova[prev],
++				       &pstate->layout)) {
++		pstate->rot_idx = prev;
++		pstate->rot_dst_iova = (u32)bufs->iova[prev];
++		return true;
++	}
++
++	dpu_plane_set_error(plane, true);
++	return false;
++}
++
+ void dpu_plane_rot_update(struct drm_plane *plane,
+ 			  struct drm_plane_state *new_state)
+ {
+@@ -332,24 +435,60 @@ void dpu_plane_rot_update(struct drm_plane *plane,
+ 	struct dpu_plane_rot_bufs *bufs = pstate->rot_bufs;
+ 	struct drm_framebuffer *fb = new_state->fb;
+ 	const struct msm_format *fmt = msm_framebuffer_format(fb);
++	bool ubwc = MSM_FORMAT_IS_UBWC(fmt);
++	u32 rot_w = drm_rect_height(&pstate->rot_src);
++	u32 rot_h = drm_rect_width(&pstate->rot_src);
+ 	u32 dst_iova = pstate->rot_dst_iova;
+ 	struct dpu_hw_fmt_layout dst;
++	struct dma_fence *f;
+ 
+-	if (!bufs)
++	if (!bufs || !rot_w || !rot_h)
+ 		return;
+ 
++	if (bufs->valid_w != rot_w || bufs->valid_h != rot_h ||
++	    bufs->valid_fmt != fmt->pixel_format || bufs->valid_ubwc != ubwc) {
++		memset(bufs->valid, 0, sizeof(bufs->valid));
++		bufs->last_valid_idx = -1;
++		bufs->valid_w = rot_w;
++		bufs->valid_h = rot_h;
++		bufs->valid_fmt = fmt->pixel_format;
++		bufs->valid_ubwc = ubwc;
++	}
++
+ 	if (!dst_iova) {
+ 		dst_iova = (u32)bufs->iova[pstate->rot_idx];
+-		if (dpu_hw_rotator_dst_layout(fmt, fb->height, fb->width,
+-					      dst_iova, &dst))
++		if (dpu_hw_rotator_dst_layout(fmt, rot_w, rot_h, dst_iova,
++					      &dst))
++			return;
++		if (dpu_hw_rotator_rotate(dpu_kms->rotator, fmt,
++					  &pstate->layout, &pstate->rot_src,
++					  &dst, new_state->rotation,
++					  dpu_plane_rot_fps(new_state))) {
++			dpu_plane_rot_fallback_prev(plane, pstate, bufs, fmt,
++						    rot_w, rot_h);
++			return;
++		}
++	} else {
++		f = bufs->fence[pstate->rot_idx];
++		if (f && dma_fence_get_status(f) < 0) {
++			dpu_plane_rot_fallback_prev(plane, pstate, bufs, fmt,
++						    rot_w, rot_h);
++			return;
++		}
++		if (dpu_hw_rotator_dst_layout(fmt, rot_w, rot_h, dst_iova,
++					      &dst))
+ 			return;
+-		dpu_hw_rotator_rotate(dpu_kms->rotator, fmt, &pstate->layout,
+-				      &dst, new_state->rotation,
+-				      dpu_plane_rot_fps(new_state));
+-	} else if (dpu_hw_rotator_dst_layout(fmt, fb->height, fb->width,
+-					     dst_iova, &dst)) {
+-		return;
+ 	}
+ 
++	bufs->valid[pstate->rot_idx] = true;
++	bufs->last_valid_idx = pstate->rot_idx;
+ 	pstate->layout = dst;
+ }
++
++void dpu_plane_rot_flush(struct drm_plane *plane)
++{
++	struct dpu_plane_state *pstate = to_dpu_plane_state(plane->state);
++
++	if (pstate->needs_rotate && pstate->rot_bufs && plane->state->visible)
++		WRITE_ONCE(pstate->rot_bufs->scanout_idx, pstate->rot_idx);
++}
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane_rot.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane_rot.h
+index 62a4b80..72642a0 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_plane_rot.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_plane_rot.h
+@@ -6,6 +6,7 @@
+ #include <linux/types.h>
+ 
+ struct dpu_global_state;
++struct dpu_hw_sspp;
+ struct dpu_mdss_cfg;
+ struct drm_crtc;
+ struct drm_crtc_state;
+@@ -23,7 +24,8 @@ int dpu_plane_rot_check(struct drm_plane *plane,
+ 			const struct drm_crtc_state *crtc_state,
+ 			struct dpu_global_state *global_state,
+ 			struct drm_crtc *crtc,
+-			const struct dpu_mdss_cfg *catalog, bool luts);
++			const struct dpu_mdss_cfg *catalog,
++			struct dpu_hw_sspp *fixed_sspp, bool luts);
+ 
+ int dpu_plane_rot_prepare(struct drm_plane *plane,
+ 			  struct drm_plane_state *new_state);
+@@ -31,4 +33,6 @@ int dpu_plane_rot_prepare(struct drm_plane *plane,
+ void dpu_plane_rot_update(struct drm_plane *plane,
+ 			  struct drm_plane_state *new_state);
+ 
++void dpu_plane_rot_flush(struct drm_plane *plane);
++
+ #endif
+-- 
+2.56.1.windows.1
+

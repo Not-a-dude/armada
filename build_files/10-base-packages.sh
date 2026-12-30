@@ -108,6 +108,8 @@ dnf5 -y install --refresh --setopt=install_weak_deps=False "${pkgs[@]}"
 
 # KDE Plasma Desktop
 kde_excludes=(
+    'abrt*'
+    gnome-abrt
     # Login Manager - we use SDDM
     plasma-login-manager
     kcm-plasmalogin
@@ -143,14 +145,16 @@ kde_excludes=(
     plasma-x11
     plasma-workspace-x11
 
-    # Wallpapers - can be reconsidered when heroic has a flatpak, its over double the wallpaper package size.
+    # Wallpapers
     plasma-workspace-wallpapers
 
     # Unwanted apps
     akonadi-server-mysql
     firewall-config
+    kaccounts-fedora
     kcharselect
     kde-partitionmanager
+    kdebugsettings
     plasma-drkonqi
     plasma-setup
     plasma-welcome
@@ -176,6 +180,7 @@ desktop_pkgs=(
     gtk2
     gtk4
     gwenview
+    kcalc
     kio-extras
     libadwaita
     libappindicator
@@ -197,7 +202,6 @@ desktop_pkgs=(
     # Miscellaneous
     cage
     firefox
-    heroic-games-launcher
     waydroid
     wl-clipboard
     wlr-randr
@@ -237,7 +241,11 @@ dnf5 -y install --setopt=install_weak_deps=False \
     gstreamer1-plugin-dav1d \
     gstreamer1-plugin-openh264 \
     gstreamer1-plugins-bad-free \
-    gstreamer1-plugins-good
+    gstreamer1-plugins-good \
+    libnice-gstreamer1
+
+# Use the FFmpeg libraries installed above.
+dnf5 -y install --setopt=install_weak_deps=False haruna
 
 #
 # Flatpak setup

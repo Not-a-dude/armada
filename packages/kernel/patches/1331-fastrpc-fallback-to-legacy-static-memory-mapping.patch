@@ -1,24 +1,28 @@
-From: Armada Linux <armada@localhost>
+From: Not-a-dude <honkhonkovic842@gmail.com>
 Date: Tue, 1 Dec 2026 21:00:00 +0700
 Subject: [PATCH] misc: fastrpc: fall back to legacy static memory mapping
 
 SM7125 CDSP firmware rejects INIT_MEM_MAP with DSP_UNSUPPORTED_API. It
-supports the older 64-bit INIT_MMAP operation, but the current MMAP ioctl
-only handles kernel-allocated heaps, leaving imported DMA buffers without
-a persistent mapping path on that firmware.
+supports the older 64-bit INIT_MMAP operation, while the upstream MMAP
+ioctl only handles kernel-allocated user-PD heaps, leaving imported DMA
+buffers (both fastrpc_mmap/MEM_MAP and libcdsprpc.so remote_mem_map/MMAP)
+without a persistent mapping path on that firmware.
 
-Retry static, zero-offset mappings through INIT_MMAP only when firmware
-explicitly rejects the newer operation. Do not emulate fd-handle, offset,
-version or attribute semantics that the older protocol cannot represent.
-Track the selected protocol so that unmapping and copy-to-user rollback
-use the matching remote operation. Pass the DMA buffer fd to rollback so
-it finds the mapping instead of inadvertently looking for fd zero.
-
-Signed-off-by: Armada Linux <armada@localhost>
+Retry static, zero-offset mappings (FASTRPC_MAP_STATIC and
+ADSP_MMAP_DMA_BUFFER) through INIT_MMAP when firmware rejects INIT_MEM_MAP,
+and route fd-backed static FASTRPC_IOCTL_MMAP/MUNMAP requests through the
+same legacy mapping path. Do not emulate fd-handle, offset, version or
+attribute semantics that INIT_MMAP cannot represent. Track the selected
+protocol so unmapping and copy-to-user rollback invoke INIT_MUNMAP and
+match the imported DMA buffer fd.
 ---
+ drivers/misc/fastrpc.c | 114 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 114 insertions(+)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
 --- a/drivers/misc/fastrpc.c
 +++ b/drivers/misc/fastrpc.c
-@@ -258,7 +258,8 @@
+@@ -258,6 +258,7 @@
  	u64 len;
  	u64 raddr;
  	u32 attr;
@@ -26,21 +30,19 @@ Signed-off-by: Armada Linux <armada@localhost>
  	u32 flags;
  	struct kref refcount;
  };
- 
-@@ -2140,11 +2141,43 @@
+@@ -2157,11 +2158,47 @@
  	return err;
  }
  
 +/* Older firmware supports static mappings through INIT_MMAP, not MEM_MAP. */
 +static int fastrpc_mem_map_legacy(struct fastrpc_user *fl,
-+				struct fastrpc_map *map,
-+				struct fastrpc_mem_map *req,
-+				struct fastrpc_mmap_rsp_msg *rsp)
++				  struct fastrpc_map *map, u32 flags,
++				  u64 vaddrin, struct fastrpc_mmap_rsp_msg *rsp)
 +{
 +	struct fastrpc_mmap_req_msg msg = {
 +		.client_id = fl->client_id,
-+		.flags = req->flags,
-+		.vaddr = req->vaddrin,
++		.flags = flags,
++		.vaddr = vaddrin,
 +		.num = sizeof(struct fastrpc_phy_page),
 +	};
 +	struct fastrpc_phy_page page = {
@@ -62,8 +64,103 @@ Signed-off-by: Armada Linux <armada@localhost>
 +	return err;
 +}
 +
- static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_mem_unmap *req)
++static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl,
++				      struct fastrpc_mem_unmap *req);
++
+ static int fastrpc_req_munmap(struct fastrpc_user *fl, char __user *argp)
  {
+ 	struct fastrpc_buf *buf = NULL, *iter, *b;
++	struct fastrpc_map *map_iter;
++	struct fastrpc_mem_unmap req_unmap = { 0 };
+ 	struct fastrpc_req_munmap req;
+ 	struct device *dev = fl->sctx->dev;
++	bool is_legacy_map = false;
+ 	int err;
+ 
+ 	if (copy_from_user(&req, argp, sizeof(req)))
+@@ -2175,7 +2212,23 @@
+ 			break;
+ 		}
+ 	}
++	if (!buf) {
++		list_for_each_entry(map_iter, &fl->maps, node) {
++			if (map_iter->legacy_mmap &&
++			    map_iter->raddr == req.vaddrout &&
++			    map_iter->len == req.size) {
++				req_unmap.fd = map_iter->fd;
++				req_unmap.vaddr = req.vaddrout;
++				req_unmap.length = req.size;
++				is_legacy_map = true;
++				break;
++			}
++		}
++	}
+ 	spin_unlock(&fl->lock);
++
++	if (is_legacy_map)
++		return fastrpc_req_mem_unmap_impl(fl, &req_unmap);
+ 
+ 	if (!buf) {
+ 		dev_err(dev, "mmap\t\tpt 0x%09llx [len 0x%08llx] not in list\n",
+@@ -2191,6 +2244,45 @@
+ 	}
+ 
+ 	return err;
++}
++
++static int fastrpc_req_mmap_dmabuf(struct fastrpc_user *fl,
++				   struct fastrpc_req_mmap *req,
++				   char __user *argp)
++{
++	struct fastrpc_mmap_rsp_msg rsp_msg = { 0 };
++	struct fastrpc_mem_unmap req_unmap = { 0 };
++	struct device *dev = fl->sctx->dev;
++	struct fastrpc_map *map = NULL;
++	int err;
++
++	err = fastrpc_map_create(fl, req->fd, req->size, 0, &map, true, 0);
++	if (err) {
++		dev_err(dev, "failed to map buffer, fd = %d\n", req->fd);
++		return err;
++	}
++
++	map->va = (void *)(uintptr_t)req->vaddrin;
++	err = fastrpc_mem_map_legacy(fl, map, req->flags, req->vaddrin, &rsp_msg);
++	if (err) {
++		dev_err(dev, "mmap error, fd %d, vaddr %llx, size %lld\n",
++			req->fd, req->vaddrin, map->len);
++		fastrpc_map_put(map);
++		return err;
++	}
++
++	map->raddr = rsp_msg.vaddr;
++	req->vaddrout = rsp_msg.vaddr;
++
++	if (copy_to_user((void __user *)argp, req, sizeof(*req))) {
++		req_unmap.fd = req->fd;
++		req_unmap.vaddr = rsp_msg.vaddr;
++		req_unmap.length = map->len;
++		fastrpc_req_mem_unmap_impl(fl, &req_unmap);
++		return -EFAULT;
++	}
++
++	return 0;
+ }
+ 
+ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
+@@ -2208,6 +2300,11 @@
+ 	if (copy_from_user(&req, argp, sizeof(req)))
+ 		return -EFAULT;
+ 
++	if (req.fd >= 0 &&
++	    (req.flags == FASTRPC_MAP_STATIC ||
++	     req.flags == ADSP_MMAP_DMA_BUFFER))
++		return fastrpc_req_mmap_dmabuf(fl, &req, argp);
++
+ 	if (req.flags != ADSP_MMAP_ADD_PAGES) {
+ 		dev_err(dev, "flag not supported 0x%x\n", req.flags);
+ 
+@@ -2283,6 +2380,7 @@
  	struct fastrpc_invoke_args args[1] = { [0] = { 0 } };
  	struct fastrpc_map *map = NULL, *iter, *m;
  	struct fastrpc_mem_unmap_req_msg req_msg = { 0 };
@@ -71,7 +168,7 @@ Signed-off-by: Armada Linux <armada@localhost>
  	int err = 0;
  	u32 sc;
  	struct device *dev = fl->sctx->dev;
-@@ -2173,6 +2206,14 @@
+@@ -2311,6 +2409,14 @@
  	args[0].length = sizeof(req_msg);
  
  	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MEM_UNMAP, 1, 0);
@@ -86,18 +183,21 @@ Signed-off-by: Armada Linux <armada@localhost>
  	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc,
  				      &args[0]);
  	if (err) {
-@@ -2243,6 +2284,10 @@
+@@ -2381,6 +2487,13 @@
  
  	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MEM_MAP, 3, 1);
  	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc, &args[0]);
 +	/* INIT_MMAP has no fd-handle, offset or attribute semantics. */
 +	if (err == DSP_UNSUPPORTED_API && !req.version &&
-+	    req.flags == FASTRPC_MAP_STATIC && !req.offset && !req.attrs)
-+		err = fastrpc_mem_map_legacy(fl, map, &req, &rsp_msg);
++	    (req.flags == FASTRPC_MAP_STATIC ||
++	     req.flags == ADSP_MMAP_DMA_BUFFER) &&
++	    !req.offset && !req.attrs)
++		err = fastrpc_mem_map_legacy(fl, map, req.flags, req.vaddrin,
++					     &rsp_msg);
  	if (err) {
  		dev_err(dev, "mem mmap error, fd %d, vaddr %llx, size %lld\n",
  			req.fd, req.vaddrin, map->len);
-@@ -2257,6 +2302,7 @@
+@@ -2395,6 +2508,7 @@
  
  	if (copy_to_user((void __user *)argp, &req, sizeof(req))) {
  		/* unmap the memory and release the buffer */

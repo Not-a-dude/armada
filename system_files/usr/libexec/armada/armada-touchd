@@ -1,0 +1,3515 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+import ctypes
+import errno
+import glob
+import json
+import logging
+import math
+import os
+import selectors
+import shlex
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+LOG = logging.getLogger("armada-touchd")
+
+EV_SYN = 0x00
+EV_KEY = 0x01
+EV_REL = 0x02
+EV_ABS = 0x03
+EV_FF = 0x15
+EV_UINPUT = 0x0101
+
+SYN_REPORT = 0x00
+REL_X = 0x00
+REL_Y = 0x01
+
+ABS_X = 0x00
+ABS_Y = 0x01
+ABS_Z = 0x02
+ABS_RX = 0x03
+ABS_RY = 0x04
+ABS_RZ = 0x05
+ABS_HAT0X = 0x10
+ABS_HAT0Y = 0x11
+ABS_MT_SLOT = 0x2F
+ABS_MT_POSITION_X = 0x35
+ABS_MT_POSITION_Y = 0x36
+ABS_MT_TRACKING_ID = 0x39
+
+BTN_LEFT = 0x110
+BTN_RIGHT = 0x111
+BTN_SOUTH = 0x130
+BTN_EAST = 0x131
+BTN_NORTH = 0x133
+BTN_WEST = 0x134
+BTN_TL = 0x136
+BTN_TR = 0x137
+BTN_SELECT = 0x13A
+BTN_START = 0x13B
+BTN_MODE = 0x13C
+BTN_THUMBL = 0x13D
+BTN_THUMBR = 0x13E
+BTN_TOUCH = 0x14A
+
+FF_RUMBLE = 0x50
+FF_PERIODIC = 0x51
+FF_SQUARE = 0x58
+FF_TRIANGLE = 0x59
+FF_SINE = 0x5A
+FF_GAIN = 0x60
+
+UI_FF_UPLOAD = 1
+UI_FF_ERASE = 2
+
+INPUT_PROP_DIRECT = 0x01
+INPUT_PROP_ACCELEROMETER = 0x06
+BUS_USB = 0x03
+
+STEAM_APPID_UI = 769
+I2C_SLAVE = 0x0703
+
+PRESETS = ("standard", "compact", "shooter", "arcade")
+HAPTIC_LEVELS = ("off", "light", "medium", "strong")
+GYRO_MODES = ("right_stick_touch", "l2_aim", "always", "off")
+GYRO_OUTPUTS = ("right_stick", "mouse")
+ROTATIONS = ("auto", "0", "90", "180", "270")
+
+HAPTIC_PROFILES = {
+    "off": (0.0, 0.0),
+    "light": (0.009, 0.42),
+    "medium": (0.013, 0.68),
+    "strong": (0.018, 0.95),
+}
+
+AW8624_SINE_WAVE = bytes((
+    0x00, 0x05, 0x0A, 0x0F, 0x14, 0x19, 0x1E, 0x23, 0x28, 0x2C, 0x30, 0x35,
+    0x39, 0x3C, 0x40, 0x43, 0x46, 0x49, 0x4B, 0x4D, 0x4F, 0x51, 0x52, 0x53,
+    0x54, 0x54, 0x54, 0x54, 0x53, 0x52, 0x51, 0x4F, 0x4D, 0x4B, 0x49, 0x46,
+    0x43, 0x40, 0x3C, 0x39, 0x35, 0x31, 0x2C, 0x28, 0x23, 0x1F, 0x1A, 0x15,
+    0x10, 0x0B, 0x05, 0x00, 0xFB, 0xF6, 0xF1, 0xEC, 0xE7, 0xE2, 0xDD, 0xD9,
+    0xD4, 0xD0, 0xCC, 0xC8, 0xC4, 0xC0, 0xBD, 0xBA, 0xB7, 0xB5, 0xB3, 0xB1,
+    0xAF, 0xAE, 0xAD, 0xAC, 0xAC, 0xAC, 0xAC, 0xAD, 0xAE, 0xAF, 0xB1, 0xB2,
+    0xB5, 0xB7, 0xBA, 0xBD, 0xC0, 0xC3, 0xC7, 0xCB, 0xCF, 0xD3, 0xD8, 0xDC,
+    0xE1, 0xE6, 0xEB, 0xF0, 0xF5, 0xFA,
+))
+
+
+def _ioc(direction: int, ioc_type: str, nr: int, size: int) -> int:
+    return (direction << 30) | (size << 16) | (ord(ioc_type) << 8) | nr
+
+
+class InputId(ctypes.Structure):
+    _fields_ = [
+        ("bustype", ctypes.c_uint16),
+        ("vendor", ctypes.c_uint16),
+        ("product", ctypes.c_uint16),
+        ("version", ctypes.c_uint16),
+    ]
+
+
+class InputAbsinfo(ctypes.Structure):
+    _fields_ = [
+        ("value", ctypes.c_int32),
+        ("minimum", ctypes.c_int32),
+        ("maximum", ctypes.c_int32),
+        ("fuzz", ctypes.c_int32),
+        ("flat", ctypes.c_int32),
+        ("resolution", ctypes.c_int32),
+    ]
+
+
+class UinputSetup(ctypes.Structure):
+    _fields_ = [
+        ("id", InputId),
+        ("name", ctypes.c_char * 80),
+        ("ff_effects_max", ctypes.c_uint32),
+    ]
+
+
+class UinputAbsSetup(ctypes.Structure):
+    _fields_ = [
+        ("code", ctypes.c_uint16),
+        ("absinfo", InputAbsinfo),
+    ]
+
+
+class FFReplay(ctypes.Structure):
+    _fields_ = [("length", ctypes.c_uint16), ("delay", ctypes.c_uint16)]
+
+
+class FFTrigger(ctypes.Structure):
+    _fields_ = [("button", ctypes.c_uint16), ("interval", ctypes.c_uint16)]
+
+
+class FFEnvelope(ctypes.Structure):
+    _fields_ = [
+        ("attack_length", ctypes.c_uint16),
+        ("attack_level", ctypes.c_uint16),
+        ("fade_length", ctypes.c_uint16),
+        ("fade_level", ctypes.c_uint16),
+    ]
+
+
+class FFRumbleEffect(ctypes.Structure):
+    _fields_ = [
+        ("strong_magnitude", ctypes.c_uint16),
+        ("weak_magnitude", ctypes.c_uint16),
+    ]
+
+
+class FFPeriodicEffect(ctypes.Structure):
+    _fields_ = [
+        ("waveform", ctypes.c_uint16),
+        ("period", ctypes.c_uint16),
+        ("magnitude", ctypes.c_int16),
+        ("offset", ctypes.c_int16),
+        ("phase", ctypes.c_uint16),
+        ("envelope", FFEnvelope),
+        ("custom_len", ctypes.c_uint32),
+        ("custom_data", ctypes.c_void_p),
+    ]
+
+
+class FFEffectUnion(ctypes.Union):
+    _fields_ = [
+        ("rumble", FFRumbleEffect),
+        ("periodic", FFPeriodicEffect),
+        ("_pad", ctypes.c_uint8 * 32),
+    ]
+
+
+class FFEffect(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint16),
+        ("id", ctypes.c_int16),
+        ("direction", ctypes.c_uint16),
+        ("trigger", FFTrigger),
+        ("replay", FFReplay),
+        ("u", FFEffectUnion),
+    ]
+
+
+class UinputFFUpload(ctypes.Structure):
+    _fields_ = [
+        ("request_id", ctypes.c_uint32),
+        ("retval", ctypes.c_int32),
+        ("effect", FFEffect),
+        ("old", FFEffect),
+    ]
+
+
+class UinputFFErase(ctypes.Structure):
+    _fields_ = [
+        ("request_id", ctypes.c_uint32),
+        ("retval", ctypes.c_int32),
+        ("effect_id", ctypes.c_uint32),
+    ]
+
+
+class InputEventStruct(ctypes.Structure):
+    _fields_ = [
+        ("tv_sec", ctypes.c_long),
+        ("tv_usec", ctypes.c_long),
+        ("type", ctypes.c_uint16),
+        ("code", ctypes.c_uint16),
+        ("value", ctypes.c_int32),
+    ]
+
+
+INPUT_EVENT_SIZE = ctypes.sizeof(InputEventStruct)
+INPUT_EVENT_FMT = "@llHHi" if ctypes.sizeof(ctypes.c_long) == 8 else "@iiHHi"
+if struct.calcsize(INPUT_EVENT_FMT) != INPUT_EVENT_SIZE:
+    INPUT_EVENT_FMT = "@qqHHi"
+
+EVIOCGNAME_256 = _ioc(2, "E", 0x06, 256)
+EVIOCGPROP_8 = _ioc(2, "E", 0x09, 8)
+EVIOCSFF = _ioc(1, "E", 0x80, ctypes.sizeof(FFEffect))
+EVIOCRMFF = _ioc(1, "E", 0x81, 4)
+EVIOCGRAB = _ioc(1, "E", 0x90, 4)
+
+UI_DEV_CREATE = _ioc(0, "U", 1, 0)
+UI_DEV_DESTROY = _ioc(0, "U", 2, 0)
+UI_DEV_SETUP = _ioc(1, "U", 3, ctypes.sizeof(UinputSetup))
+UI_ABS_SETUP = _ioc(1, "U", 4, ctypes.sizeof(UinputAbsSetup))
+UI_SET_EVBIT = _ioc(1, "U", 100, 4)
+UI_SET_KEYBIT = _ioc(1, "U", 101, 4)
+UI_SET_RELBIT = _ioc(1, "U", 102, 4)
+UI_SET_ABSBIT = _ioc(1, "U", 103, 4)
+UI_SET_FFBIT = _ioc(1, "U", 107, 4)
+UI_SET_PHYS = _ioc(1, "U", 108, ctypes.sizeof(ctypes.c_void_p))
+UI_BEGIN_FF_UPLOAD = _ioc(3, "U", 200, ctypes.sizeof(UinputFFUpload))
+UI_END_FF_UPLOAD = _ioc(1, "U", 201, ctypes.sizeof(UinputFFUpload))
+UI_BEGIN_FF_ERASE = _ioc(3, "U", 202, ctypes.sizeof(UinputFFErase))
+UI_END_FF_ERASE = _ioc(1, "U", 203, ctypes.sizeof(UinputFFErase))
+
+
+def eviocgbit(ev: int, byte_len: int) -> int:
+    return _ioc(2, "E", 0x20 + ev, byte_len)
+
+
+def eviocgabs(axis: int) -> int:
+    return _ioc(2, "E", 0x40 + axis, ctypes.sizeof(InputAbsinfo))
+
+
+def clamp(value: float, low: float, high: float) -> float:
+    return low if value < low else high if value > high else value
+
+
+def clamp_int(value: int, low: int, high: int) -> int:
+    return low if value < low else high if value > high else value
+
+
+def read_device_env() -> dict[str, str]:
+    helper = os.environ.get("ARMADA_DEVICE_ENV", "/usr/libexec/armada/device-env")
+    if not os.path.isfile(helper):
+        return {}
+    try:
+        output = subprocess.check_output([helper], text=True, timeout=3, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    env: dict[str, str] = {}
+    for line in output.splitlines():
+        if "=" not in line:
+            continue
+        key, raw = line.split("=", 1)
+        try:
+            parts = shlex.split(raw)
+            env[key] = parts[0] if parts else ""
+        except ValueError:
+            env[key] = raw.strip("'\"")
+    return env
+
+
+def default_enabled_for_device(device_env: dict[str, str] | None = None) -> bool:
+    env = device_env if device_env is not None else read_device_env()
+    if "ARMADA_IP_TARGETS" in env:
+        return env.get("ARMADA_IP_TARGETS", "").strip() == ""
+    return False
+
+
+def default_config(enabled_default: bool = True) -> dict:
+    return {
+        "enabled": bool(enabled_default),
+        "preset": "standard",
+        "opacity": 55,
+        "scale": 100,
+        "auto_hide_controller": True,
+        "left_stick_floating": True,
+        "haptic_level": "medium",
+        "game_rumble": True,
+        "gyro_mode": "right_stick_touch",
+        "gyro_output": "right_stick",
+        "gyro_sensitivity": 100,
+        "gyro_invert_x": False,
+        "gyro_invert_y": False,
+        "gyro_bias": [0.0, 0.0, 0.0],
+        "rotation": "auto",
+    }
+
+
+def normalize_config(raw: dict | None, enabled_default: bool = True) -> dict:
+    base = default_config(enabled_default)
+    if not isinstance(raw, dict):
+        return base
+
+    if isinstance(raw.get("enabled"), bool):
+        base["enabled"] = raw["enabled"]
+    if raw.get("preset") in PRESETS:
+        base["preset"] = raw["preset"]
+
+    for key, low, high in (("opacity", 15, 95), ("scale", 75, 135), ("gyro_sensitivity", 25, 250)):
+        val = raw.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+            base[key] = clamp_int(int(round(val)), low, high)
+
+    for key in ("auto_hide_controller", "left_stick_floating", "game_rumble", "gyro_invert_x", "gyro_invert_y"):
+        if isinstance(raw.get(key), bool):
+            base[key] = raw[key]
+
+    if raw.get("haptic_level") in HAPTIC_LEVELS:
+        base["haptic_level"] = raw["haptic_level"]
+    if raw.get("gyro_mode") in GYRO_MODES:
+        base["gyro_mode"] = raw["gyro_mode"]
+    if raw.get("gyro_output") in GYRO_OUTPUTS:
+        base["gyro_output"] = raw["gyro_output"]
+    if str(raw.get("rotation", "")) in ROTATIONS:
+        base["rotation"] = str(raw["rotation"])
+
+    bias = raw.get("gyro_bias")
+    if isinstance(bias, (list, tuple)) and len(bias) == 3:
+        try:
+            vals = [float(x) for x in bias]
+            if all(math.isfinite(v) and abs(v) < 5.0 for v in vals):
+                base["gyro_bias"] = vals
+        except (TypeError, ValueError):
+            pass
+
+    return base
+
+
+def config_path() -> Path:
+    override = os.environ.get("ARMADA_TOUCH_CONFIG")
+    if override:
+        return Path(override)
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    root = Path(xdg) if xdg else (Path.home() / ".config")
+    return root / "armada-touch" / "config.json"
+
+
+def socket_path() -> Path:
+    override = os.environ.get("ARMADA_TOUCH_SOCKET")
+    if override:
+        return Path(override)
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(runtime) / "armada-touch.sock"
+
+
+def load_config(path: Path | None = None, enabled_default: bool = True) -> dict:
+    target = path or config_path()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return default_config(enabled_default)
+    return normalize_config(data, enabled_default)
+
+
+def save_config(cfg: dict, path: Path | None = None) -> None:
+    target = path or config_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".config.", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(cfg, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def resolve_rotation_deg(
+    config_rotation: str,
+    panel_orientation: str = "",
+    raw_w: int = 0,
+    raw_h: int = 0,
+    screen_w: int = 0,
+    screen_h: int = 0,
+) -> int:
+    if config_rotation in ("0", "90", "180", "270"):
+        return int(config_rotation)
+    orient = (panel_orientation or "").strip().lower().replace("_", " ").replace("-", " ")
+    if orient in ("right", "right side up", "90"):
+        return 90
+    if orient in ("left", "left side up", "270"):
+        return 270
+    if orient in ("upside down", "bottom", "bottom side up", "180"):
+        return 180
+    if orient in ("normal", "0"):
+        if raw_w > 0 and raw_h > 0 and screen_w > 0 and screen_h > 0:
+            if raw_w < raw_h and screen_w > screen_h:
+                return 90
+        return 0
+    if raw_w > 0 and raw_h > 0 and screen_w > 0 and screen_h > 0:
+        if raw_w < raw_h and screen_w > screen_h:
+            return 90
+    return 0
+
+
+def transform_touch_point(
+    raw_x: float,
+    raw_y: float,
+    x_min: float,
+    x_max: float,
+    y_min: float,
+    y_max: float,
+    screen_w: int,
+    screen_h: int,
+    rotation_deg: int,
+) -> tuple[float, float]:
+    span_x = max(1.0, float(x_max - x_min))
+    span_y = max(1.0, float(y_max - y_min))
+    rx = clamp((float(raw_x) - float(x_min)) / span_x, 0.0, 1.0)
+    ry = clamp((float(raw_y) - float(y_min)) / span_y, 0.0, 1.0)
+
+    rot = rotation_deg % 360
+    if rot == 90:
+        lx = ry
+        ly = 1.0 - rx
+    elif rot == 180:
+        lx = 1.0 - rx
+        ly = 1.0 - ry
+    elif rot == 270:
+        lx = 1.0 - ry
+        ly = rx
+    else:
+        lx = rx
+        ly = ry
+
+    max_x = max(0.0, float(screen_w - 1))
+    max_y = max(0.0, float(screen_h - 1))
+    return (clamp(lx * max_x, 0.0, max_x), clamp(ly * max_y, 0.0, max_y))
+
+
+@dataclass(frozen=True)
+class ControlSpec:
+    id: str
+    kind: str
+    label: str
+    cx: float
+    cy: float
+    rx: float
+    ry: float
+    key_code: int = 0
+    axis_code: int = -1
+    group: str = ""
+    zone: tuple[float, float, float, float] | None = None
+
+    def hit_test(self, px: float, py: float) -> bool:
+        if self.zone is not None:
+            x0, y0, x1, y1 = self.zone
+            return x0 <= px <= x1 and y0 <= py <= y1
+        if self.kind in ("pill", "shoulder"):
+            return abs(px - self.cx) <= self.rx * 1.12 and abs(py - self.cy) <= self.ry * 1.18
+        dx = (px - self.cx) / max(1.0, self.rx)
+        dy = (py - self.cy) / max(1.0, self.ry)
+        return (dx * dx + dy * dy) <= 1.22
+
+    def dirty_box(self, pad: int = 24) -> tuple[int, int, int, int]:
+        if self.zone is not None and self.kind == "stick":
+            x0, y0, x1, y1 = self.zone
+            return (int(x0 - pad), int(y0 - pad), int(x1 - x0 + 2 * pad), int(y1 - y0 + 2 * pad))
+        x0 = int(math.floor(self.cx - self.rx - pad))
+        y0 = int(math.floor(self.cy - self.ry - pad))
+        w = int(math.ceil(2.0 * self.rx + 2 * pad))
+        h = int(math.ceil(2.0 * self.ry + 2 * pad))
+        return (x0, y0, w, h)
+
+
+def build_layout(screen_w: int, screen_h: int, preset: str = "standard", scale_pct: int = 100) -> list[ControlSpec]:
+    w = float(max(640, screen_w))
+    h = float(max(360, screen_h))
+    unit = min(w * 0.5, h)
+    s = clamp(scale_pct / 100.0, 0.75, 1.35)
+    preset_name = preset if preset in PRESETS else "standard"
+
+    stick_r = unit * 0.125 * s
+    dpad_r = unit * 0.108 * s
+    btn_r = unit * 0.049 * s
+    diamond_d = btn_r * 2.18
+    sh_rx = unit * 0.088 * s
+    sh_ry = unit * 0.040 * s
+    pill_rx = unit * 0.046 * s
+    pill_ry = unit * 0.026 * s
+    thumb_pill_rx = unit * 0.036 * s
+    thumb_pill_ry = unit * 0.024 * s
+
+    controls: list[ControlSpec] = []
+
+    if preset_name == "compact":
+        ls_cx, ls_cy = unit * 0.21, h - unit * 0.21
+        dp_cx, dp_cy = unit * 0.36, h - unit * 0.44
+        rs_cx, rs_cy = w - unit * 0.36, h - unit * 0.21
+        ab_cx, ab_cy = w - unit * 0.19, h - unit * 0.43
+        sh_y1, sh_y2 = h - unit * 0.63, h - unit * 0.73
+        sh_in = unit * 0.16
+    elif preset_name == "shooter":
+        ls_cx, ls_cy = unit * 0.23, h - unit * 0.23
+        dp_cx, dp_cy = unit * 0.43, h - unit * 0.19
+        rs_cx, rs_cy = w - unit * 0.35, h - unit * 0.26
+        ab_cx, ab_cy = w - unit * 0.17, h - unit * 0.44
+        sh_y1, sh_y2 = h * 0.26, h * 0.15
+        sh_in = unit * 0.20
+    else:
+        ls_cx, ls_cy = unit * 0.24, h - unit * 0.23
+        dp_cx, dp_cy = unit * 0.21, h - unit * 0.51
+        rs_cx, rs_cy = w - unit * 0.39, h - unit * 0.22
+        ab_cx, ab_cy = w - unit * 0.20, h - unit * 0.49
+        sh_y1, sh_y2 = h - unit * 0.72, h - unit * 0.82
+        sh_in = unit * 0.20
+
+    sh_y2 = max(sh_ry + 12.0, sh_y2)
+    sh_y1 = max(sh_y2 + sh_ry * 2.25, sh_y1)
+
+    if preset_name != "arcade":
+        ls_zone = (
+            max(8.0, ls_cx - stick_r * 1.45),
+            max(sh_y1 + sh_ry + 12.0, ls_cy - stick_r * 1.35),
+            min(w * 0.38, ls_cx + stick_r * 1.45),
+            min(h - 8.0, ls_cy + stick_r * 1.35),
+        )
+        rs_mult = 1.60 if preset_name == "shooter" else 1.32
+        rs_zone = (
+            max(w * 0.58, rs_cx - stick_r * rs_mult),
+            max(sh_y1 + sh_ry + 12.0, rs_cy - stick_r * 1.32),
+            min(w - 8.0, rs_cx + stick_r * 1.32),
+            min(h - 8.0, rs_cy + stick_r * 1.32),
+        )
+        controls.append(ControlSpec("left_stick", "stick", "LS", ls_cx, ls_cy, stick_r, stick_r, zone=ls_zone))
+        controls.append(ControlSpec("right_stick", "stick", "RS", rs_cx, rs_cy, stick_r, stick_r, zone=rs_zone))
+        controls.append(ControlSpec("l3", "pill", "L3", ls_cx + stick_r * 1.36, ls_cy + stick_r * 0.78, thumb_pill_rx, thumb_pill_ry, key_code=BTN_THUMBL))
+        controls.append(ControlSpec("r3", "pill", "R3", rs_cx - stick_r * 1.36, rs_cy + stick_r * 0.78, thumb_pill_rx, thumb_pill_ry, key_code=BTN_THUMBR))
+    else:
+        dp_cx, dp_cy = unit * 0.24, h - unit * 0.28
+        ab_cx, ab_cy = w - unit * 0.23, h - unit * 0.28
+        dpad_r = unit * 0.132 * s
+        btn_r = unit * 0.056 * s
+        diamond_d = btn_r * 2.22
+        sh_y1 = h - unit * 0.55
+
+    controls.append(ControlSpec("dpad", "dpad", "DPAD", dp_cx, dp_cy, dpad_r, dpad_r))
+
+    controls.extend((
+        ControlSpec("face_a", "button", "A", ab_cx, ab_cy + diamond_d * 0.5, btn_r, btn_r, key_code=BTN_SOUTH, group="face"),
+        ControlSpec("face_b", "button", "B", ab_cx + diamond_d * 0.5, ab_cy, btn_r, btn_r, key_code=BTN_EAST, group="face"),
+        ControlSpec("face_x", "button", "X", ab_cx - diamond_d * 0.5, ab_cy, btn_r, btn_r, key_code=BTN_NORTH, group="face"),
+        ControlSpec("face_y", "button", "Y", ab_cx, ab_cy - diamond_d * 0.5, btn_r, btn_r, key_code=BTN_WEST, group="face"),
+    ))
+
+    if preset_name == "shooter":
+        trig_rx, trig_ry = sh_rx * 1.22, sh_ry * 1.28
+        controls.extend((
+            ControlSpec("l2", "shoulder", "L2", sh_in, sh_y2 + trig_ry * 0.4, trig_rx, trig_ry, axis_code=ABS_Z),
+            ControlSpec("l1", "shoulder", "L1", sh_in + trig_rx * 2.25, sh_y2 + trig_ry * 0.4, sh_rx * 0.95, sh_ry * 1.05, key_code=BTN_TL),
+            ControlSpec("r2", "shoulder", "R2", w - sh_in, sh_y2 + trig_ry * 0.4, trig_rx, trig_ry, axis_code=ABS_RZ),
+            ControlSpec("r1", "shoulder", "R1", w - sh_in - trig_rx * 2.25, sh_y2 + trig_ry * 0.4, sh_rx * 0.95, sh_ry * 1.05, key_code=BTN_TR),
+        ))
+    elif preset_name == "arcade":
+        controls.extend((
+            ControlSpec("l1", "shoulder", "L1", dp_cx, sh_y1, sh_rx * 1.08, sh_ry * 1.05, key_code=BTN_TL),
+            ControlSpec("r1", "shoulder", "R1", ab_cx, sh_y1, sh_rx * 1.08, sh_ry * 1.05, key_code=BTN_TR),
+        ))
+    else:
+        controls.extend((
+            ControlSpec("l2", "shoulder", "L2", sh_in, sh_y2, sh_rx, sh_ry, axis_code=ABS_Z),
+            ControlSpec("l1", "shoulder", "L1", sh_in + sh_rx * 1.25, sh_y1, sh_rx, sh_ry, key_code=BTN_TL),
+            ControlSpec("r2", "shoulder", "R2", w - sh_in, sh_y2, sh_rx, sh_ry, axis_code=ABS_RZ),
+            ControlSpec("r1", "shoulder", "R1", w - sh_in - sh_rx * 1.25, sh_y1, sh_rx, sh_ry, key_code=BTN_TR),
+        ))
+
+    dock_y = h - max(pill_ry + 16.0, unit * 0.065)
+    dock_step = pill_rx * 2.35
+    mid_x = w * 0.5
+    controls.extend((
+        ControlSpec("select", "pill", "SELECT", mid_x - 1.5 * dock_step, dock_y, pill_rx, pill_ry, key_code=BTN_SELECT),
+        ControlSpec("steam", "pill", "STEAM", mid_x - 0.5 * dock_step, dock_y, pill_rx, pill_ry, key_code=BTN_MODE),
+        ControlSpec("qam", "pill", "QAM", mid_x + 0.5 * dock_step, dock_y, pill_rx, pill_ry, key_code=-1),
+        ControlSpec("start", "pill", "START", mid_x + 1.5 * dock_step, dock_y, pill_rx, pill_ry, key_code=BTN_START),
+    ))
+    return controls
+
+
+def layout_window_geometry(controls: list[ControlSpec], screen_w: int, screen_h: int) -> tuple[int, int, int, int]:
+    if not controls:
+        return (0, 0, screen_w, screen_h)
+    min_x = screen_w
+    min_y = screen_h
+    max_x = 0
+    max_y = 0
+    for ctrl in controls:
+        bx, by, bw, bh = ctrl.dirty_box(pad=28)
+        min_x = min(min_x, bx)
+        min_y = min(min_y, by)
+        max_x = max(max_x, bx + bw)
+        max_y = max(max_y, by + bh)
+    # Align bounds to 8-pixel workgroups matching gamescope partial overlay blit dispatches.
+    x0 = max(0, (min_x // 8) * 8)
+    y0 = max(0, (min_y // 8) * 8)
+    x1 = min(screen_w, ((max_x + 7) // 8) * 8)
+    y1 = min(screen_h, ((max_y + 7) // 8) * 8)
+    return (x0, y0, max(64, x1 - x0), max(64, y1 - y0))
+
+
+def compute_stick_vector(dx: float, dy: float, radius: float, deadzone: float = 0.08) -> tuple[float, float, float]:
+    dist = math.hypot(dx, dy)
+    norm = dist / max(1.0, radius)
+    if norm <= deadzone or dist < 1e-6:
+        return (0.0, 0.0, norm)
+    scaled = min(1.0, (norm - deadzone) / max(1e-6, 1.0 - deadzone))
+    return ((dx / dist) * scaled, (dy / dist) * scaled, norm)
+
+
+def compute_dpad_hat(dx: float, dy: float, radius: float) -> tuple[int, int]:
+    dist = math.hypot(dx, dy)
+    if dist < radius * 0.22:
+        return (0, 0)
+    angle = math.degrees(math.atan2(dy, dx))
+    # 8-way sectors of 45 degrees each; +/-67.5 degree thresholds enable diagonals cleanly.
+    hx = 1 if -67.5 <= angle <= 67.5 else (-1 if (angle >= 112.5 or angle <= -112.5) else 0)
+    hy = 1 if 22.5 <= angle <= 157.5 else (-1 if -157.5 <= angle <= -22.5 else 0)
+    return (hx, hy)
+
+
+@dataclass
+class TouchSlot:
+    active: bool = False
+    tracking_id: int = -1
+    raw_x: float = 0.0
+    raw_y: float = 0.0
+    px: float = 0.0
+    py: float = 0.0
+    start_px: float = 0.0
+    start_py: float = 0.0
+    start_time: float = 0.0
+    max_move: float = 0.0
+    owner_id: str = ""
+    just_pressed: bool = False
+    just_released: bool = False
+
+
+@dataclass
+class GamepadFrame:
+    lx: float = 0.0
+    ly: float = 0.0
+    rx: float = 0.0
+    ry: float = 0.0
+    l2: int = 0
+    r2: int = 0
+    hat_x: int = 0
+    hat_y: int = 0
+    buttons: set[int] = field(default_factory=set)
+    pressed_ids: set[str] = field(default_factory=set)
+    right_stick_touched: bool = False
+    left_stick_offset: tuple[float, float] = (0.0, 0.0)
+    left_stick_origin: tuple[float, float] | None = None
+    right_stick_offset: tuple[float, float] = (0.0, 0.0)
+
+
+class MultiTouchProcessor:
+    def __init__(
+        self,
+        screen_w: int = 2400,
+        screen_h: int = 1080,
+        x_min: int = 0,
+        x_max: int = 1079,
+        y_min: int = 0,
+        y_max: int = 2399,
+        rotation_deg: int = 90,
+        preset: str = "standard",
+        scale_pct: int = 100,
+        left_stick_floating: bool = True,
+        max_slots: int = 12,
+    ) -> None:
+        self.screen_w = screen_w
+        self.screen_h = screen_h
+        self.x_min = x_min
+        self.x_max = x_max
+        self.y_min = y_min
+        self.y_max = y_max
+        self.rotation_deg = rotation_deg
+        self.preset = preset
+        self.scale_pct = scale_pct
+        self.left_stick_floating = left_stick_floating
+        self.slots = [TouchSlot() for _ in range(max(2, max_slots))]
+        self.current_slot = 0
+        self.controls: list[ControlSpec] = []
+        self.control_map: dict[str, ControlSpec] = {}
+        self.face_controls: list[ControlSpec] = []
+        self.quick_hidden = False
+        self._three_finger_armed = False
+        self._three_finger_start = 0.0
+        self._left_origin: tuple[float, float] | None = None
+        self._left_at_rim = False
+        self._right_at_rim = False
+        self._last_rim_pulse = 0.0
+        self._qam_chord_until = 0.0
+        self.frame = GamepadFrame()
+        self._rendered_pressed: set[str] = set()
+        self._rendered_ls: tuple[float, float] = (0.0, 0.0)
+        self._rendered_rs: tuple[float, float] = (0.0, 0.0)
+        self._rendered_ls_origin: tuple[float, float] | None = None
+        self.full_redraw_needed = True
+        self.rebuild_layout()
+
+    def rebuild_layout(self) -> None:
+        self.controls = build_layout(self.screen_w, self.screen_h, self.preset, self.scale_pct)
+        self.control_map = {c.id: c for c in self.controls}
+        self.face_controls = [c for c in self.controls if c.group == "face"]
+        self.full_redraw_needed = True
+
+    def update_config(self, cfg: dict, rotation_deg: int | None = None) -> bool:
+        if rotation_deg is not None:
+            self.rotation_deg = rotation_deg
+        layout_changed = (
+            cfg["preset"] != self.preset
+            or cfg["scale"] != self.scale_pct
+            or cfg["left_stick_floating"] != self.left_stick_floating
+        )
+        self.preset = cfg["preset"]
+        self.scale_pct = cfg["scale"]
+        self.left_stick_floating = cfg["left_stick_floating"]
+        if layout_changed:
+            self.rebuild_layout()
+        return layout_changed
+
+    def reset_touches(self) -> None:
+        for slot in self.slots:
+            slot.active = False
+            slot.tracking_id = -1
+            slot.owner_id = ""
+            slot.just_pressed = False
+            slot.just_released = False
+        self._left_origin = None
+        self._left_at_rim = False
+        self._right_at_rim = False
+        self._three_finger_armed = False
+        self._qam_chord_until = 0.0
+        self.frame = GamepadFrame()
+        self.full_redraw_needed = True
+
+    def process_event(self, ev_type: int, ev_code: int, ev_value: int, now: float | None = None) -> list[str]:
+        ts = time.monotonic() if now is None else now
+        if ev_type == EV_ABS:
+            if ev_code == ABS_MT_SLOT:
+                if 0 <= ev_value < len(self.slots):
+                    self.current_slot = ev_value
+            elif ev_code == ABS_MT_TRACKING_ID:
+                slot = self.slots[self.current_slot]
+                if ev_value >= 0:
+                    if not slot.active:
+                        slot.just_pressed = True
+                        slot.start_time = ts
+                        slot.max_move = 0.0
+                    slot.active = True
+                    slot.tracking_id = ev_value
+                else:
+                    if slot.active:
+                        slot.just_released = True
+                    slot.active = False
+                    slot.tracking_id = -1
+            elif ev_code == ABS_MT_POSITION_X:
+                self.slots[self.current_slot].raw_x = float(ev_value)
+            elif ev_code == ABS_MT_POSITION_Y:
+                self.slots[self.current_slot].raw_y = float(ev_value)
+            elif ev_code == ABS_X and not any(s.tracking_id >= 0 for s in self.slots):
+                self.slots[0].raw_x = float(ev_value)
+            elif ev_code == ABS_Y and not any(s.tracking_id >= 0 for s in self.slots):
+                self.slots[0].raw_y = float(ev_value)
+            return []
+
+        if ev_type == EV_KEY and ev_code == BTN_TOUCH:
+            # Single-touch fallback only when the driver omits Protocol B tracking IDs.
+            if not any(s.tracking_id >= 0 for s in self.slots):
+                slot = self.slots[0]
+                if ev_value and not slot.active:
+                    slot.active = True
+                    slot.just_pressed = True
+                    slot.start_time = ts
+                    slot.max_move = 0.0
+                elif not ev_value and slot.active:
+                    slot.active = False
+                    slot.just_released = True
+            return []
+
+        if ev_type == EV_SYN and ev_code == SYN_REPORT:
+            return self._commit_syn(ts)
+        return []
+
+    def _hit_control(self, px: float, py: float, claimed_sticks: set[str]) -> str:
+        # Check discrete buttons and pills before broader stick thumb zones so nearby L3/R3 pills win.
+        for ctrl in self.controls:
+            if ctrl.kind in ("button", "pill", "shoulder", "dpad") and ctrl.hit_test(px, py):
+                return ctrl.id
+        for ctrl in self.controls:
+            if ctrl.kind == "stick" and ctrl.id not in claimed_sticks and ctrl.hit_test(px, py):
+                return ctrl.id
+        return ""
+
+    def _commit_syn(self, now: float) -> list[str]:
+        haptic_events: list[str] = []
+        claimed_sticks = {s.owner_id for s in self.slots if s.active and not s.just_pressed and s.owner_id in ("left_stick", "right_stick")}
+
+        for slot in self.slots:
+            if slot.active or slot.just_released:
+                px, py = transform_touch_point(
+                    slot.raw_x,
+                    slot.raw_y,
+                    self.x_min,
+                    self.x_max,
+                    self.y_min,
+                    self.y_max,
+                    self.screen_w,
+                    self.screen_h,
+                    self.rotation_deg,
+                )
+                slot.px, slot.py = px, py
+                if slot.just_pressed:
+                    slot.start_px, slot.start_py = px, py
+                    slot.max_move = 0.0
+                    if not self.quick_hidden:
+                        slot.owner_id = self._hit_control(px, py, claimed_sticks)
+                        if slot.owner_id in ("left_stick", "right_stick"):
+                            claimed_sticks.add(slot.owner_id)
+                            if slot.owner_id == "left_stick" and self.left_stick_floating:
+                                ls_ctrl = self.control_map["left_stick"]
+                                ox = clamp(px, ls_ctrl.rx + 12.0, self.screen_w - ls_ctrl.rx - 12.0)
+                                oy = clamp(py, ls_ctrl.ry + 12.0, self.screen_h - ls_ctrl.ry - 12.0)
+                                self._left_origin = (ox, oy)
+                    else:
+                        slot.owner_id = ""
+                else:
+                    slot.max_move = max(slot.max_move, math.hypot(px - slot.start_px, py - slot.start_py))
+
+            if slot.just_released:
+                if slot.owner_id == "left_stick":
+                    self._left_origin = None
+                    self._left_at_rim = False
+                elif slot.owner_id == "right_stick":
+                    self._right_at_rim = False
+                slot.owner_id = ""
+                slot.just_released = False
+            slot.just_pressed = False
+
+        active_slots = [s for s in self.slots if s.active]
+        if len(active_slots) == 3 and not self._three_finger_armed:
+            if all((now - s.start_time) < 0.12 for s in active_slots):
+                self._three_finger_armed = True
+                self._three_finger_start = now
+        elif self._three_finger_armed:
+            if any(s.max_move > 38.0 for s in active_slots) or (now - self._three_finger_start) > 0.28:
+                self._three_finger_armed = False
+            elif len(active_slots) == 0:
+                self._three_finger_armed = False
+                self.quick_hidden = not self.quick_hidden
+                self.reset_touches()
+                haptic_events.append("button")
+                return haptic_events
+
+        if self.quick_hidden:
+            self.frame = GamepadFrame()
+            return haptic_events
+
+        prev_frame = self.frame
+        next_frame = GamepadFrame()
+
+        for slot in active_slots:
+            oid = slot.owner_id
+            if not oid:
+                continue
+            ctrl = self.control_map.get(oid)
+            if ctrl is None:
+                continue
+
+            if oid == "left_stick":
+                origin = self._left_origin if (self.left_stick_floating and self._left_origin) else (ctrl.cx, ctrl.cy)
+                dx = slot.px - origin[0]
+                dy = slot.py - origin[1]
+                vx, vy, norm = compute_stick_vector(dx, dy, ctrl.rx)
+                next_frame.lx, next_frame.ly = vx, vy
+                next_frame.pressed_ids.add("left_stick")
+                next_frame.left_stick_origin = origin
+                clamp_scale = min(1.0, ctrl.rx / max(1.0, math.hypot(dx, dy)))
+                next_frame.left_stick_offset = (dx * clamp_scale, dy * clamp_scale)
+                if norm >= 0.98 and not self._left_at_rim and (now - self._last_rim_pulse) >= 0.14:
+                    self._left_at_rim = True
+                    self._last_rim_pulse = now
+                    haptic_events.append("edge")
+                elif norm < 0.90:
+                    self._left_at_rim = False
+
+            elif oid == "right_stick":
+                dx = slot.px - ctrl.cx
+                dy = slot.py - ctrl.cy
+                vx, vy, norm = compute_stick_vector(dx, dy, ctrl.rx)
+                next_frame.rx, next_frame.ry = vx, vy
+                next_frame.right_stick_touched = True
+                next_frame.pressed_ids.add("right_stick")
+                clamp_scale = min(1.0, ctrl.rx / max(1.0, math.hypot(dx, dy)))
+                next_frame.right_stick_offset = (dx * clamp_scale, dy * clamp_scale)
+                if norm >= 0.98 and not self._right_at_rim and (now - self._last_rim_pulse) >= 0.14:
+                    self._right_at_rim = True
+                    self._last_rim_pulse = now
+                    haptic_events.append("edge")
+                elif norm < 0.90:
+                    self._right_at_rim = False
+
+            elif oid == "dpad":
+                hx, hy = compute_dpad_hat(slot.px - ctrl.cx, slot.py - ctrl.cy, ctrl.rx)
+                next_frame.hat_x, next_frame.hat_y = hx, hy
+                if hx != 0 or hy != 0:
+                    next_frame.pressed_ids.add("dpad")
+
+            elif ctrl.group == "face":
+                # Allow thumb-roll chords across adjacent A/B/X/Y buttons.
+                matched = False
+                for fc in self.face_controls:
+                    dist = math.hypot(slot.px - fc.cx, slot.py - fc.cy)
+                    if dist <= fc.rx * 1.24:
+                        next_frame.buttons.add(fc.key_code)
+                        next_frame.pressed_ids.add(fc.id)
+                        matched = True
+                if not matched and ctrl.hit_test(slot.px, slot.py):
+                    next_frame.buttons.add(ctrl.key_code)
+                    next_frame.pressed_ids.add(ctrl.id)
+
+            elif oid == "qam":
+                if ctrl.hit_test(slot.px, slot.py):
+                    next_frame.pressed_ids.add("qam")
+                    if "qam" not in prev_frame.pressed_ids:
+                        self._qam_chord_until = now + 0.08
+
+            elif ctrl.axis_code == ABS_Z:
+                if math.hypot(slot.px - ctrl.cx, slot.py - ctrl.cy) <= max(ctrl.rx, ctrl.ry) * 2.2:
+                    next_frame.l2 = 255
+                    next_frame.pressed_ids.add(ctrl.id)
+
+            elif ctrl.axis_code == ABS_RZ:
+                if math.hypot(slot.px - ctrl.cx, slot.py - ctrl.cy) <= max(ctrl.rx, ctrl.ry) * 2.2:
+                    next_frame.r2 = 255
+                    next_frame.pressed_ids.add(ctrl.id)
+
+            elif ctrl.key_code > 0:
+                if math.hypot(slot.px - ctrl.cx, slot.py - ctrl.cy) <= max(ctrl.rx, ctrl.ry) * 2.0:
+                    next_frame.buttons.add(ctrl.key_code)
+                    next_frame.pressed_ids.add(ctrl.id)
+
+        if now < self._qam_chord_until:
+            next_frame.buttons.add(BTN_MODE)
+            next_frame.buttons.add(BTN_SOUTH)
+
+        newly_pressed = next_frame.pressed_ids - prev_frame.pressed_ids
+        discrete_new = {cid for cid in newly_pressed if cid not in ("left_stick", "right_stick", "dpad")}
+        if discrete_new:
+            haptic_events.append("button")
+        if (next_frame.hat_x, next_frame.hat_y) != (prev_frame.hat_x, prev_frame.hat_y) and (
+            next_frame.hat_x != 0 or next_frame.hat_y != 0
+        ):
+            haptic_events.append("edge")
+
+        self.frame = next_frame
+        return haptic_events
+
+    def tick_timers(self, now: float) -> bool:
+        if self._qam_chord_until > 0.0 and now >= self._qam_chord_until:
+            self._qam_chord_until = 0.0
+            if "qam" not in self.frame.pressed_ids:
+                changed = False
+                if BTN_MODE in self.frame.buttons and "steam" not in self.frame.pressed_ids:
+                    self.frame.buttons.discard(BTN_MODE)
+                    changed = True
+                if BTN_SOUTH in self.frame.buttons and "face_a" not in self.frame.pressed_ids:
+                    self.frame.buttons.discard(BTN_SOUTH)
+                    changed = True
+                return changed
+        return False
+
+    def has_pending_timers(self, now: float) -> bool:
+        return self._qam_chord_until > now
+
+    def collect_dirty_controls(self) -> set[str]:
+        if self.full_redraw_needed:
+            self.full_redraw_needed = False
+            self._rendered_pressed = set(self.frame.pressed_ids)
+            self._rendered_ls = self.frame.left_stick_offset
+            self._rendered_rs = self.frame.right_stick_offset
+            self._rendered_ls_origin = self.frame.left_stick_origin
+            return {c.id for c in self.controls}
+
+        dirty = set(self.frame.pressed_ids ^ self._rendered_pressed)
+        if math.hypot(
+            self.frame.left_stick_offset[0] - self._rendered_ls[0],
+            self.frame.left_stick_offset[1] - self._rendered_ls[1],
+        ) >= 1.5 or self.frame.left_stick_origin != self._rendered_ls_origin:
+            dirty.add("left_stick")
+            self._rendered_ls = self.frame.left_stick_offset
+            self._rendered_ls_origin = self.frame.left_stick_origin
+
+        if math.hypot(
+            self.frame.right_stick_offset[0] - self._rendered_rs[0],
+            self.frame.right_stick_offset[1] - self._rendered_rs[1],
+        ) >= 1.5:
+            dirty.add("right_stick")
+            self._rendered_rs = self.frame.right_stick_offset
+
+        self._rendered_pressed = set(self.frame.pressed_ids)
+        return dirty
+
+
+class GyroProcessor:
+    def __init__(self, bias: list[float] | None = None) -> None:
+        self.bias = list(bias) if bias and len(bias) == 3 else [0.0, 0.0, 0.0]
+        self.calibrated = any(abs(v) > 1e-7 for v in self.bias)
+        self.calibrating = False
+        self._cal_end_time = 0.0
+        self._cal_samples: list[tuple[float, float, float]] = []
+        self.last_calibration_error = ""
+        self._ema_x = 0.0
+        self._ema_y = 0.0
+        self._mouse_rem_x = 0.0
+        self._mouse_rem_y = 0.0
+
+    def start_calibration(self, now: float, duration_sec: float = 1.5) -> None:
+        self.calibrating = True
+        self._cal_end_time = now + duration_sec
+        self._cal_samples.clear()
+        self.last_calibration_error = ""
+
+    def map_axes(
+        self,
+        gx: float,
+        gy: float,
+        gz: float,
+        rotation_deg: int,
+        invert_x: bool = False,
+        invert_y: bool = False,
+    ) -> tuple[float, float]:
+        # Project dL/dt = omega x (0, 0, -1) = (-gy, gx, 0) onto screen right and screen down axes.
+        rot = rotation_deg % 360
+        if rot == 90:
+            aim_x = -gx - 0.15 * gz
+            aim_y = gy
+        elif rot == 180:
+            aim_x = gy
+            aim_y = gx
+        elif rot == 270:
+            aim_x = gx - 0.15 * gz
+            aim_y = -gy
+        else:
+            aim_x = -gy
+            aim_y = -gx
+
+        if invert_x:
+            aim_x = -aim_x
+        if invert_y:
+            aim_y = -aim_y
+        return (aim_x, aim_y)
+
+    def should_activate(self, mode: str, right_stick_touched: bool, l2_value: int) -> bool:
+        if mode == "right_stick_touch":
+            return right_stick_touched
+        if mode == "l2_aim":
+            return l2_value >= 32
+        if mode == "always":
+            return True
+        return False
+
+    def feed_sample(
+        self,
+        gx: float,
+        gy: float,
+        gz: float,
+        now: float,
+        dt: float,
+        cfg: dict,
+        rotation_deg: int,
+        right_stick_touched: bool,
+        l2_value: int,
+    ) -> tuple[float, float, int, int, bool]:
+        cal_finished = False
+        if self.calibrating:
+            self._cal_samples.append((gx, gy, gz))
+            if now >= self._cal_end_time and len(self._cal_samples) >= 5:
+                n = float(len(self._cal_samples))
+                mx = sum(s[0] for s in self._cal_samples) / n
+                my = sum(s[1] for s in self._cal_samples) / n
+                mz = sum(s[2] for s in self._cal_samples) / n
+                max_dev = max(
+                    max(abs(s[0] - mx), abs(s[1] - my), abs(s[2] - mz))
+                    for s in self._cal_samples
+                )
+                self.calibrating = False
+                if max_dev > 0.35:
+                    self.last_calibration_error = "Device moved during calibration. Place it flat and try again."
+                else:
+                    self.bias = [round(mx, 6), round(my, 6), round(mz, 6)]
+                    self.calibrated = True
+                    self.last_calibration_error = ""
+                    cal_finished = True
+            return (0.0, 0.0, 0, 0, cal_finished)
+
+        if not self.should_activate(cfg["gyro_mode"], right_stick_touched, l2_value):
+            self._ema_x = 0.0
+            self._ema_y = 0.0
+            self._mouse_rem_x = 0.0
+            self._mouse_rem_y = 0.0
+            return (0.0, 0.0, 0, 0, False)
+
+        cx = gx - self.bias[0]
+        cy = gy - self.bias[1]
+        cz = gz - self.bias[2]
+
+        aim_x, aim_y = self.map_axes(
+            cx,
+            cy,
+            cz,
+            rotation_deg,
+            bool(cfg.get("gyro_invert_x")),
+            bool(cfg.get("gyro_invert_y")),
+        )
+
+        # Thermal noise gate around stationary zero rate (~0.7 deg/s).
+        noise_floor = 0.012
+        mag = math.hypot(aim_x, aim_y)
+        if mag <= noise_floor:
+            aim_x, aim_y = 0.0, 0.0
+        else:
+            scale = (mag - noise_floor) / mag
+            aim_x *= scale
+            aim_y *= scale
+
+        alpha = 0.58
+        self._ema_x = alpha * aim_x + (1.0 - alpha) * self._ema_x
+        self._ema_y = alpha * aim_y + (1.0 - alpha) * self._ema_y
+
+        sens = clamp(cfg["gyro_sensitivity"] / 100.0, 0.25, 2.5)
+        if cfg["gyro_output"] == "mouse":
+            px_per_rad = 920.0 * sens
+            step_dt = clamp(dt, 0.001, 0.05)
+            raw_dx = self._ema_x * step_dt * px_per_rad + self._mouse_rem_x
+            raw_dy = self._ema_y * step_dt * px_per_rad + self._mouse_rem_y
+            rel_x = int(math.trunc(raw_dx))
+            rel_y = int(math.trunc(raw_dy))
+            self._mouse_rem_x = raw_dx - rel_x
+            self._mouse_rem_y = raw_dy - rel_y
+            return (0.0, 0.0, rel_x, rel_y, False)
+
+        full_rate_rad_s = 2.2 / sens
+        sx = self._ema_x / full_rate_rad_s
+        sy = self._ema_y / full_rate_rad_s
+        return (clamp(sx, -1.0, 1.0), clamp(sy, -1.0, 1.0), 0, 0, False)
+
+    @staticmethod
+    def combine_right_stick(touch_rx: float, touch_ry: float, gyro_rx: float, gyro_ry: float) -> tuple[int, int]:
+        g_mag = math.hypot(gyro_rx, gyro_ry)
+        t_mag = math.hypot(touch_rx, touch_ry)
+        gx, gy = gyro_rx, gyro_ry
+        # Lift fine gyro motion past typical 12% in-game stick deadzones when touch stick is near center.
+        if g_mag > 0.003 and t_mag < 0.08:
+            anti_dz = 0.12
+            boosted = anti_dz + (1.0 - anti_dz) * min(1.0, g_mag)
+            gx = (gyro_rx / g_mag) * boosted
+            gy = (gyro_ry / g_mag) * boosted
+
+        rx = touch_rx + gx
+        ry = touch_ry + gy
+        total = math.hypot(rx, ry)
+        if total > 1.0:
+            rx /= total
+            ry /= total
+        return (
+            clamp_int(int(round(rx * 32767.0)), -32767, 32767),
+            clamp_int(int(round(ry * 32767.0)), -32767, 32767),
+        )
+
+
+@dataclass
+class ActiveFFSlot:
+    strong: int = 0
+    weak: int = 0
+    periodic_mag: int = 0
+    playing: bool = False
+    start_at: float = 0.0
+    stop_at: float = 0.0
+
+
+class HapticsProcessor:
+    def __init__(self, backend=None) -> None:
+        self.backend = backend
+        self.ff_gain = 1.0
+        self.ff_slots: dict[int, ActiveFFSlot] = {}
+        self._pulse_until = 0.0
+        self._pulse_amp = 0.0
+        self._current_amp = 0.0
+
+    def trigger_pulse(self, kind: str, haptic_level: str, now: float | None = None) -> float:
+        ts = time.monotonic() if now is None else now
+        if kind == "test":
+            level = haptic_level if haptic_level != "off" else "medium"
+            _, base_amp = HAPTIC_PROFILES.get(level, (0.013, 0.72))
+            dur = 0.085
+            amp = max(0.55, base_amp)
+        else:
+            dur, amp = HAPTIC_PROFILES.get(haptic_level, (0.0, 0.0))
+            if dur <= 0.0 or amp <= 0.0:
+                return 0.0
+            if kind == "edge":
+                dur *= 0.65
+                amp *= 0.55
+
+        self._pulse_until = max(self._pulse_until, ts + dur)
+        self._pulse_amp = max(self._pulse_amp if ts < self._pulse_until else 0.0, amp)
+        self.sync(ts, game_rumble_enabled=True)
+        return amp
+
+    def upload_effect(self, effect_id: int, effect_type: int, strong: int, weak: int, periodic_mag: int, length_ms: int, delay_ms: int) -> None:
+        slot = self.ff_slots.get(effect_id) or ActiveFFSlot()
+        if effect_type == FF_RUMBLE:
+            slot.strong = clamp_int(int(strong), 0, 65535)
+            slot.weak = clamp_int(int(weak), 0, 65535)
+            slot.periodic_mag = 0
+        elif effect_type == FF_PERIODIC:
+            slot.periodic_mag = clamp_int(abs(int(periodic_mag)), 0, 32767)
+            slot.strong = 0
+            slot.weak = 0
+        slot._length_ms = max(0, int(length_ms))  # type: ignore[attr-defined]
+        slot._delay_ms = max(0, int(delay_ms))  # type: ignore[attr-defined]
+        self.ff_slots[effect_id] = slot
+
+    def erase_effect(self, effect_id: int, now: float | None = None) -> None:
+        self.ff_slots.pop(effect_id, None)
+        self.sync(time.monotonic() if now is None else now, True)
+
+    def set_gain(self, gain_value: int) -> None:
+        self.ff_gain = clamp(gain_value / 65535.0, 0.0, 1.0)
+
+    def play_effect(self, effect_id: int, repeat_count: int, now: float, game_rumble_enabled: bool) -> None:
+        slot = self.ff_slots.get(effect_id)
+        if slot is None:
+            return
+        if repeat_count <= 0:
+            slot.playing = False
+        else:
+            delay_s = getattr(slot, "_delay_ms", 0) / 1000.0
+            length_ms = getattr(slot, "_length_ms", 0)
+            slot.playing = True
+            slot.start_at = now + delay_s
+            slot.stop_at = 0.0 if length_ms <= 0 else (slot.start_at + (length_ms * min(repeat_count, 16)) / 1000.0)
+        self.sync(now, game_rumble_enabled)
+
+    def compute_amplitude(self, now: float, game_rumble_enabled: bool) -> float:
+        if now >= self._pulse_until:
+            self._pulse_amp = 0.0
+            self._pulse_until = 0.0
+        pulse = self._pulse_amp
+
+        rumble = 0.0
+        if game_rumble_enabled:
+            for slot in self.ff_slots.values():
+                if not slot.playing:
+                    continue
+                if slot.stop_at > 0.0 and now >= slot.stop_at:
+                    slot.playing = False
+                    continue
+                if now < slot.start_at:
+                    continue
+                if slot.periodic_mag > 0:
+                    amp = (slot.periodic_mag / 32767.0) * self.ff_gain
+                else:
+                    amp = ((0.72 * slot.strong + 0.38 * slot.weak) / 65535.0) * self.ff_gain
+                rumble = max(rumble, clamp(amp, 0.0, 1.0))
+
+        return clamp(max(pulse, rumble), 0.0, 1.0)
+
+    def sync(self, now: float, game_rumble_enabled: bool) -> float:
+        target = self.compute_amplitude(now, game_rumble_enabled)
+        if abs(target - self._current_amp) >= 0.02 or (target == 0.0 and self._current_amp > 0.0):
+            self._current_amp = target
+            if self.backend is not None:
+                rem_ms = max(10, int(round((self._pulse_until - now) * 1000.0))) if self._pulse_until > now else 200
+                self.backend.set_amplitude(target, rem_ms)
+        return self._current_amp
+
+    def has_active_timers(self, now: float) -> bool:
+        if self._pulse_until > now or self._current_amp > 0.0:
+            return True
+        return any(s.playing for s in self.ff_slots.values())
+
+    def stop_all(self) -> None:
+        self._pulse_amp = 0.0
+        self._pulse_until = 0.0
+        for slot in self.ff_slots.values():
+            slot.playing = False
+        if self._current_amp > 0.0 or self.backend is not None:
+            self._current_amp = 0.0
+            if self.backend is not None:
+                self.backend.set_amplitude(0.0, 0)
+
+
+class EvdevFFHapticsBackend:
+    name = "Kernel force-feedback actuator"
+
+    def __init__(self, fd: int, dev_name: str) -> None:
+        self.fd = fd
+        self.name = dev_name
+        self.effect_id = -1
+
+    def set_amplitude(self, amplitude: float, duration_ms: int) -> None:
+        if fcntl is None or self.fd < 0:
+            return
+        level = clamp_int(int(round(amplitude * 65535.0)), 0, 65535)
+        if level == 0:
+            if self.effect_id >= 0:
+                self._write_play(self.effect_id, 0)
+            return
+        eff = FFEffect()
+        eff.type = FF_RUMBLE
+        eff.id = self.effect_id
+        eff.replay.length = clamp_int(max(duration_ms, 25), 10, 10000)
+        eff.replay.delay = 0
+        eff.u.rumble.strong_magnitude = level
+        eff.u.rumble.weak_magnitude = level
+        try:
+            fcntl.ioctl(self.fd, EVIOCSFF, eff, True)
+            self.effect_id = eff.id
+            self._write_play(self.effect_id, 1)
+        except OSError:
+            pass
+
+    def _write_play(self, eff_id: int, val: int) -> None:
+        try:
+            os.write(self.fd, struct.pack(INPUT_EVENT_FMT, 0, 0, EV_FF, eff_id, val))
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            self.set_amplitude(0.0, 0)
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = -1
+
+
+class Aw8624I2cHapticsBackend:
+    def __init__(self, fd: int, bus_label: str) -> None:
+        self.fd = fd
+        self.name = f"Awinic AW8624 LRA ({bus_label})"
+        self._running = False
+        self._init_chip()
+
+    def _write_reg(self, reg: int, val: int) -> None:
+        os.write(self.fd, bytes((reg & 0xFF, val & 0xFF)))
+
+    def _read_reg(self, reg: int) -> int:
+        os.write(self.fd, bytes((reg & 0xFF,)))
+        data = os.read(self.fd, 1)
+        return data[0] if data else -1
+
+    def _init_chip(self) -> None:
+        self._write_reg(0x00, 0xAA)
+        time.sleep(0.002)
+        _ = self._read_reg(0x02)
+        self._write_reg(0x04, 0x01)
+        self._write_reg(0x2E, 0x40)
+        self._write_reg(0x31, 0x1B)
+        self._write_reg(0x32, 0x1B)
+        self._write_reg(0x33, 0x16)
+        self._write_reg(0x4D, 0x11)
+        self._write_reg(0x5D, 0x68)
+        self._write_reg(0x04, 0x21)
+        self._write_reg(0x40, 0x08)
+        self._write_reg(0x41, 0x00)
+        end_addr = 0x0800 + 5 + len(AW8624_SINE_WAVE) - 1
+        header = bytes((0x01, 0x08, 0x05, (end_addr >> 8) & 0xFF, end_addr & 0xFF))
+        for b in header + AW8624_SINE_WAVE:
+            self._write_reg(0x42, b)
+        self._write_reg(0x04, 0x01)
+        self._write_reg(0x07, 0x01)
+        self._write_reg(0x08, 0x00)
+        self._write_reg(0x0F, 0xF0)
+
+    def set_amplitude(self, amplitude: float, duration_ms: int) -> None:
+        _ = duration_ms
+        if self.fd < 0:
+            return
+        try:
+            if amplitude <= 0.01:
+                if self._running:
+                    self._write_reg(0x05, 0x00)
+                    self._write_reg(0x04, 0x01)
+                    self._running = False
+                return
+            gain = clamp_int(int(round(amplitude * 0x80)), 0x14, 0x80)
+            self._write_reg(0x39, gain)
+            if not self._running:
+                self._write_reg(0x04, 0x00)
+                self._write_reg(0x05, 0x01)
+                self._running = True
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            self.set_amplitude(0.0, 0)
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = -1
+
+
+class SysfsLedHapticsBackend:
+    def __init__(self, led_dir: Path) -> None:
+        self.led_dir = led_dir
+        self.name = f"Vibrator LED ({led_dir.name})"
+        self.has_activate = (led_dir / "activate").exists() and (led_dir / "duration").exists()
+        self.max_brightness = 255
+        try:
+            self.max_brightness = max(1, int((led_dir / "max_brightness").read_text().strip()))
+        except (OSError, ValueError):
+            pass
+
+    def set_amplitude(self, amplitude: float, duration_ms: int) -> None:
+        try:
+            if self.has_activate:
+                if amplitude <= 0.01:
+                    (self.led_dir / "activate").write_text("0\n")
+                else:
+                    if (self.led_dir / "state").exists():
+                        (self.led_dir / "state").write_text("1\n")
+                    (self.led_dir / "duration").write_text(f"{clamp_int(duration_ms, 8, 5000)}\n")
+                    (self.led_dir / "activate").write_text("1\n")
+            else:
+                val = 0 if amplitude <= 0.01 else clamp_int(int(round(amplitude * self.max_brightness)), 1, self.max_brightness)
+                (self.led_dir / "brightness").write_text(f"{val}\n")
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        self.set_amplitude(0.0, 0)
+
+
+class TimedOutputHapticsBackend:
+    def __init__(self, enable_file: Path) -> None:
+        self.enable_file = enable_file
+        self.name = "Timed output vibrator"
+
+    def set_amplitude(self, amplitude: float, duration_ms: int) -> None:
+        try:
+            ms = 0 if amplitude <= 0.01 else clamp_int(duration_ms, 8, 5000)
+            self.enable_file.write_text(f"{ms}\n")
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        self.set_amplitude(0.0, 0)
+
+
+def _test_bit(buf: bytes, bit: int) -> bool:
+    idx = bit // 8
+    return idx < len(buf) and bool(buf[idx] & (1 << (bit % 8)))
+
+
+def _evdev_bits(fd: int, ev: int, nbytes: int = 96) -> bytes:
+    if fcntl is None:
+        return b""
+    arr = bytearray(nbytes)
+    try:
+        fcntl.ioctl(fd, eviocgbit(ev, nbytes), arr, True)
+    except OSError:
+        return b""
+    return bytes(arr)
+
+
+def _evdev_props(fd: int) -> bytes:
+    if fcntl is None:
+        return b""
+    arr = bytearray(8)
+    try:
+        fcntl.ioctl(fd, EVIOCGPROP_8, arr, True)
+    except OSError:
+        return b""
+    return bytes(arr)
+
+
+def _evdev_name(fd: int) -> str:
+    if fcntl is None:
+        return ""
+    arr = bytearray(256)
+    try:
+        fcntl.ioctl(fd, EVIOCGNAME_256, arr, True)
+    except OSError:
+        return ""
+    return arr.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+
+
+def _evdev_absinfo(fd: int, axis: int) -> InputAbsinfo | None:
+    if fcntl is None:
+        return None
+    info = InputAbsinfo()
+    try:
+        fcntl.ioctl(fd, eviocgabs(axis), info, True)
+        return info
+    except OSError:
+        return None
+
+
+def _is_virtual_event_node(event_path: str) -> bool:
+    sys_node = Path("/sys/class/input") / Path(event_path).name / "device"
+    try:
+        real = os.path.realpath(str(sys_node))
+        return "/devices/virtual/" in real
+    except OSError:
+        return False
+
+
+def discover_touchscreen(preferred_name: str = "") -> tuple[int, str, InputAbsinfo, InputAbsinfo, int] | None:
+    if fcntl is None:
+        return None
+    candidates: list[tuple[int, int, str, InputAbsinfo, InputAbsinfo, int]] = []
+    for path in sorted(glob.glob("/dev/input/event*")):
+        if _is_virtual_event_node(path):
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        ev_bits = _evdev_bits(fd, 0, 8)
+        abs_bits = _evdev_bits(fd, EV_ABS, 16)
+        props = _evdev_props(fd)
+        name = _evdev_name(fd)
+        has_mt = _test_bit(ev_bits, EV_ABS) and _test_bit(abs_bits, ABS_MT_POSITION_X) and _test_bit(abs_bits, ABS_MT_POSITION_Y)
+        if not has_mt:
+            os.close(fd)
+            continue
+        ax = _evdev_absinfo(fd, ABS_MT_POSITION_X)
+        ay = _evdev_absinfo(fd, ABS_MT_POSITION_Y)
+        slot_info = _evdev_absinfo(fd, ABS_MT_SLOT)
+        if ax is None or ay is None or ax.maximum <= ax.minimum or ay.maximum <= ay.minimum:
+            os.close(fd)
+            continue
+        max_slots = (slot_info.maximum - slot_info.minimum + 1) if (slot_info and slot_info.maximum >= slot_info.minimum) else 10
+        score = 0
+        if preferred_name and name == preferred_name:
+            score += 100
+        if _test_bit(props, INPUT_PROP_DIRECT):
+            score += 20
+        candidates.append((score, fd, name or Path(path).name, ax, ay, max(2, min(max_slots, 16))))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _, best_fd, best_name, best_ax, best_ay, best_slots = candidates[0]
+    for _, fd, *_ in candidates[1:]:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return (best_fd, best_name, best_ax, best_ay, best_slots)
+
+
+def discover_haptics_backend():
+    if fcntl is not None:
+        keywords = ("haptic", "vibrator", "vibra", "aw86", "drv26", "pm8xxx", "pmi8998", "qcom-hv", "spmi_haptics")
+        for path in sorted(glob.glob("/dev/input/event*")):
+            if _is_virtual_event_node(path):
+                continue
+            try:
+                fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+            except OSError:
+                continue
+            ev_bits = _evdev_bits(fd, 0, 8)
+            ff_bits = _evdev_bits(fd, EV_FF, 16)
+            key_bits = _evdev_bits(fd, EV_KEY, 64)
+            name = _evdev_name(fd)
+            lower = name.lower()
+            is_actuator = any(k in lower for k in keywords) or not _test_bit(key_bits, BTN_SOUTH)
+            if _test_bit(ev_bits, EV_FF) and _test_bit(ff_bits, FF_RUMBLE) and is_actuator:
+                return EvdevFFHapticsBackend(fd, name or Path(path).name)
+            os.close(fd)
+
+        # Fallback for unbound Awinic AW8624 at 0x5a on i2c4 (Xiaomi Redmi Note 9 Pro).
+        for sys_i2c in sorted(glob.glob("/sys/bus/i2c/devices/*-005a")):
+            sys_dir = Path(sys_i2c)
+            if (sys_dir / "driver").exists():
+                continue
+            compat_file = sys_dir / "of_node" / "compatible"
+            try:
+                compat = compat_file.read_bytes().decode("ascii", errors="ignore")
+            except OSError:
+                compat = ""
+            if "awinic,aw8624" not in compat:
+                continue
+            bus_num = sys_dir.name.split("-", 1)[0]
+            dev_node = f"/dev/i2c-{bus_num}"
+            try:
+                fd = os.open(dev_node, os.O_RDWR)
+                fcntl.ioctl(fd, I2C_SLAVE, 0x5A)
+                os.write(fd, b"\x00")
+                chip_id = os.read(fd, 1)
+                if chip_id and chip_id[0] in (0x24, 0x95):
+                    return Aw8624I2cHapticsBackend(fd, dev_node)
+                os.close(fd)
+            except OSError:
+                pass
+
+    for led_path in sorted(glob.glob("/sys/class/leds/*")):
+        lower = Path(led_path).name.lower()
+        if "vibrator" in lower or "haptic" in lower:
+            led_dir = Path(led_path)
+            if (led_dir / "activate").exists() or (led_dir / "brightness").exists():
+                return SysfsLedHapticsBackend(led_dir)
+
+    timed = Path("/sys/class/timed_output/vibrator/enable")
+    if timed.exists():
+        return TimedOutputHapticsBackend(timed)
+    return None
+
+
+def has_physical_gamepad() -> bool:
+    if fcntl is None:
+        return False
+    for path in glob.glob("/dev/input/event*"):
+        if _is_virtual_event_node(path):
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        ev_bits = _evdev_bits(fd, 0, 8)
+        key_bits = _evdev_bits(fd, EV_KEY, 64)
+        abs_bits = _evdev_bits(fd, EV_ABS, 16)
+        os.close(fd)
+        if _test_bit(ev_bits, EV_KEY) and _test_bit(key_bits, BTN_SOUTH) and _test_bit(abs_bits, ABS_X):
+            return True
+    return False
+
+
+def _qrtr_service_present(service_id: int = 400) -> bool:
+    # Check QRTR name service directly so failed libssc opens never leak QRTR lookups.
+    af_qipcrtr = 42
+    try:
+        sock = socket.socket(af_qipcrtr, socket.SOCK_DGRAM, 0)
+    except OSError:
+        return False
+    try:
+        sock.settimeout(0.08)
+        sock.getsockname()
+        pkt = struct.pack("<IIIII", 10, service_id, 0, 0, 0)
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        except OSError:
+            return False
+
+        class SockaddrQrtr(ctypes.Structure):
+            _fields_ = [("sq_family", ctypes.c_uint16), ("sq_node", ctypes.c_uint32), ("sq_port", ctypes.c_uint32)]
+
+        addr = SockaddrQrtr(af_qipcrtr, 0, 0xFFFFFFFE)
+        buf = ctypes.create_string_buffer(pkt, len(pkt))
+        rc = libc.sendto(sock.fileno(), buf, len(pkt), 0, ctypes.byref(addr), ctypes.sizeof(addr))
+        if rc < 0:
+            return False
+        while True:
+            try:
+                reply = sock.recv(64)
+            except OSError:
+                return False
+            if len(reply) < 20:
+                continue
+            cmd, srv, _, node, port = struct.unpack("<IIIII", reply[:20])
+            if cmd != 4:
+                continue
+            if srv == 0 and node == 0 and port == 0:
+                return False
+            if srv == service_id:
+                return True
+    finally:
+        sock.close()
+
+
+class SscGyroBackend:
+    def __init__(self) -> None:
+        self.name = "Qualcomm SSC gyroscope"
+        self._glib = None
+        self._gobject = None
+        self._ssc = None
+        self._sensor = None
+        self._cb_ref = None
+        self._latest: tuple[float, float, float] | None = None
+        self._mount = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        self._load_mount_correction()
+
+    def _load_mount_correction(self) -> None:
+        gyro_conf = Path("/etc/armada/gyro.conf")
+        if not gyro_conf.is_file():
+            return
+        try:
+            for line in gyro_conf.read_text(encoding="utf-8").splitlines():
+                if line.startswith("ARMADA_GYRO_CORRECTION="):
+                    raw = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    rows = [r.strip() for r in raw.split(";") if r.strip()]
+                    if len(rows) == 3:
+                        mat = [[float(x.strip()) for x in r.split(",")] for r in rows]
+                        if all(len(r) == 3 for r in mat):
+                            self._mount = mat
+        except (OSError, ValueError):
+            pass
+
+    def open(self) -> bool:
+        if not _qrtr_service_present(400):
+            return False
+        try:
+            glib = ctypes.CDLL("libglib-2.0.so.0")
+            gobject = ctypes.CDLL("libgobject-2.0.so.0")
+            ssc = None
+            for soname in ("libssc.so.2", "libssc.so.0", "libssc.so"):
+                try:
+                    ssc = ctypes.CDLL(soname)
+                    break
+                except OSError:
+                    continue
+            if ssc is None:
+                return False
+
+            glib.g_main_context_iteration.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            glib.g_main_context_iteration.restype = ctypes.c_int
+            gobject.g_signal_connect_data.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+            ]
+            gobject.g_signal_connect_data.restype = ctypes.c_ulong
+            gobject.g_object_unref.argtypes = [ctypes.c_void_p]
+
+            ssc.ssc_sensor_gyroscope_new_sync.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            ssc.ssc_sensor_gyroscope_new_sync.restype = ctypes.c_void_p
+            ssc.ssc_sensor_gyroscope_open_sync.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            ssc.ssc_sensor_gyroscope_open_sync.restype = ctypes.c_int
+
+            err = ctypes.c_void_p()
+            sensor = ssc.ssc_sensor_gyroscope_new_sync(None, ctypes.byref(err))
+            if not sensor or err.value:
+                return False
+
+            if hasattr(ssc, "ssc_sensor_set_sample_rate"):
+                ssc.ssc_sensor_set_sample_rate.argtypes = [ctypes.c_void_p, ctypes.c_float]
+                ssc.ssc_sensor_set_sample_rate(sensor, ctypes.c_float(200.0))
+
+            err = ctypes.c_void_p()
+            opened = ssc.ssc_sensor_gyroscope_open_sync(sensor, None, ctypes.byref(err))
+            if not opened or err.value:
+                return False
+
+            cb_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_void_p)
+
+            def _on_measurement(_obj, x: float, y: float, z: float, _data) -> None:
+                m = self._mount
+                rx = m[0][0] * x + m[0][1] * y + m[0][2] * z
+                ry = m[1][0] * x + m[1][1] * y + m[1][2] * z
+                rz = m[2][0] * x + m[2][1] * y + m[2][2] * z
+                self._latest = (float(rx), float(ry), float(rz))
+
+            self._cb_ref = cb_type(_on_measurement)
+            gobject.g_signal_connect_data(
+                sensor,
+                b"measurement",
+                ctypes.cast(self._cb_ref, ctypes.c_void_p),
+                None,
+                None,
+                0,
+            )
+            self._glib = glib
+            self._gobject = gobject
+            self._ssc = ssc
+            self._sensor = sensor
+            return True
+        except OSError:
+            return False
+
+    def poll_sample(self) -> tuple[float, float, float] | None:
+        if self._glib is None:
+            return None
+        for _ in range(64):
+            if not self._glib.g_main_context_iteration(None, 0):
+                break
+        sample = self._latest
+        self._latest = None
+        return sample
+
+    def close(self) -> None:
+        self._sensor = None
+        self._glib = None
+
+
+class IioGyroBackend:
+    def __init__(self, iio_dir: Path) -> None:
+        self.iio_dir = iio_dir
+        try:
+            label = (iio_dir / "name").read_text().strip()
+        except OSError:
+            label = iio_dir.name
+        self.name = f"IIO gyroscope ({label})"
+        self.scale = 1.0
+        for scale_name in ("in_anglvel_scale", "in_anglvel_x_scale"):
+            p = iio_dir / scale_name
+            if p.exists():
+                try:
+                    self.scale = float(p.read_text().strip())
+                    break
+                except (OSError, ValueError):
+                    pass
+
+    def _read_axis(self, axis: str) -> float:
+        raw_p = self.iio_dir / f"in_anglvel_{axis}_raw"
+        if raw_p.exists():
+            return float(raw_p.read_text().strip()) * self.scale
+        inp_p = self.iio_dir / f"in_anglvel_{axis}_input"
+        return float(inp_p.read_text().strip())
+
+    def poll_sample(self) -> tuple[float, float, float] | None:
+        try:
+            return (self._read_axis("x"), self._read_axis("y"), self._read_axis("z"))
+        except (OSError, ValueError):
+            return None
+
+    def close(self) -> None:
+        pass
+
+
+class EvdevGyroBackend:
+    def __init__(self, fd: int, dev_name: str, res_x: float, res_y: float, res_z: float) -> None:
+        self.fd = fd
+        self.name = f"Motion sensor ({dev_name})"
+        self.res_x = max(1.0, res_x)
+        self.res_y = max(1.0, res_y)
+        self.res_z = max(1.0, res_z)
+        self._gx = 0.0
+        self._gy = 0.0
+        self._gz = 0.0
+        self._updated = False
+
+    def poll_sample(self) -> tuple[float, float, float] | None:
+        if self.fd < 0:
+            return None
+        while True:
+            try:
+                chunk = os.read(self.fd, INPUT_EVENT_SIZE * 32)
+            except BlockingIOError:
+                break
+            except OSError:
+                return None
+            if not chunk:
+                break
+            for offset in range(0, len(chunk) - INPUT_EVENT_SIZE + 1, INPUT_EVENT_SIZE):
+                _, _, ev_type, ev_code, ev_val = struct.unpack_from(INPUT_EVENT_FMT, chunk, offset)
+                if ev_type == EV_ABS:
+                    if ev_code == ABS_RX:
+                        self._gx = math.radians(ev_val / self.res_x)
+                        self._updated = True
+                    elif ev_code == ABS_RY:
+                        self._gy = math.radians(ev_val / self.res_y)
+                        self._updated = True
+                    elif ev_code == ABS_RZ:
+                        self._gz = math.radians(ev_val / self.res_z)
+                        self._updated = True
+        if not self._updated:
+            return None
+        self._updated = False
+        return (self._gx, self._gy, self._gz)
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = -1
+
+
+def discover_gyro_backend():
+    ssc = SscGyroBackend()
+    if ssc.open():
+        return ssc
+
+    for iio_path in sorted(glob.glob("/sys/bus/iio/devices/iio:device*")):
+        d = Path(iio_path)
+        if (d / "in_anglvel_x_raw").exists() or (d / "in_anglvel_x_input").exists():
+            return IioGyroBackend(d)
+
+    if fcntl is not None:
+        for path in sorted(glob.glob("/dev/input/event*")):
+            if _is_virtual_event_node(path):
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+            props = _evdev_props(fd)
+            abs_bits = _evdev_bits(fd, EV_ABS, 16)
+            name = _evdev_name(fd)
+            lower = name.lower()
+            is_imu = _test_bit(props, INPUT_PROP_ACCELEROMETER) or any(
+                k in lower for k in ("gyro", "imu", "bmi", "icm", "lsm6")
+            )
+            if is_imu and _test_bit(abs_bits, ABS_RX) and _test_bit(abs_bits, ABS_RY) and _test_bit(abs_bits, ABS_RZ):
+                ax = _evdev_absinfo(fd, ABS_RX)
+                ay = _evdev_absinfo(fd, ABS_RY)
+                az = _evdev_absinfo(fd, ABS_RZ)
+                rx = float(ax.resolution) if (ax and ax.resolution > 0) else 16.4
+                ry = float(ay.resolution) if (ay and ay.resolution > 0) else 16.4
+                rz = float(az.resolution) if (az and az.resolution > 0) else 16.4
+                return EvdevGyroBackend(fd, name or Path(path).name, rx, ry, rz)
+            os.close(fd)
+    return None
+
+
+class VirtualGamepad:
+    def __init__(self, haptics: HapticsProcessor) -> None:
+        self.haptics = haptics
+        self.fd = -1
+        self.mouse_fd = -1
+        self._last_axes: dict[int, int] = {}
+        self._last_buttons: set[int] = set()
+
+    def open(self) -> bool:
+        if fcntl is None or not os.path.exists("/dev/uinput"):
+            return False
+        try:
+            fd = os.open("/dev/uinput", os.O_RDWR | os.O_NONBLOCK)
+        except OSError as err:
+            LOG.warning("cannot open /dev/uinput: %s", err)
+            return False
+
+        try:
+            for ev in (EV_SYN, EV_KEY, EV_ABS, EV_FF):
+                fcntl.ioctl(fd, UI_SET_EVBIT, ev)
+
+            for key in (
+                BTN_SOUTH,
+                BTN_EAST,
+                BTN_NORTH,
+                BTN_WEST,
+                BTN_TL,
+                BTN_TR,
+                BTN_SELECT,
+                BTN_START,
+                BTN_MODE,
+                BTN_THUMBL,
+                BTN_THUMBR,
+            ):
+                fcntl.ioctl(fd, UI_SET_KEYBIT, key)
+
+            for ff in (FF_RUMBLE, FF_PERIODIC, FF_SQUARE, FF_TRIANGLE, FF_SINE, FF_GAIN):
+                fcntl.ioctl(fd, UI_SET_FFBIT, ff)
+
+            phys = ctypes.create_string_buffer(b"armada-touchd/gamepad0")
+            try:
+                fcntl.ioctl(fd, UI_SET_PHYS, phys)
+            except OSError:
+                pass
+
+            axes = (
+                (ABS_X, -32768, 32767, 16, 128),
+                (ABS_Y, -32768, 32767, 16, 128),
+                (ABS_RX, -32768, 32767, 16, 128),
+                (ABS_RY, -32768, 32767, 16, 128),
+                (ABS_Z, 0, 255, 0, 0),
+                (ABS_RZ, 0, 255, 0, 0),
+                (ABS_HAT0X, -1, 1, 0, 0),
+                (ABS_HAT0Y, -1, 1, 0, 0),
+            )
+            for code, low, high, fuzz, flat in axes:
+                fcntl.ioctl(fd, UI_SET_ABSBIT, code)
+                abs_setup = UinputAbsSetup()
+                abs_setup.code = code
+                abs_setup.absinfo = InputAbsinfo(0, low, high, fuzz, flat, 0)
+                fcntl.ioctl(fd, UI_ABS_SETUP, abs_setup)
+
+            setup = UinputSetup()
+            setup.id = InputId(BUS_USB, 0x045E, 0x028E, 0x0110)
+            setup.name = b"Microsoft X-Box 360 pad"
+            setup.ff_effects_max = 16
+            fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+            fcntl.ioctl(fd, UI_DEV_CREATE)
+            self.fd = fd
+        except OSError as err:
+            LOG.warning("uinput gamepad setup failed: %s", err)
+            os.close(fd)
+            return False
+
+        self._open_mouse()
+        return True
+
+    def _open_mouse(self) -> None:
+        if fcntl is None:
+            return
+        try:
+            mfd = os.open("/dev/uinput", os.O_RDWR | os.O_NONBLOCK)
+            for ev in (EV_SYN, EV_KEY, EV_REL):
+                fcntl.ioctl(mfd, UI_SET_EVBIT, ev)
+            for key in (BTN_LEFT, BTN_RIGHT):
+                fcntl.ioctl(mfd, UI_SET_KEYBIT, key)
+            for rel in (REL_X, REL_Y):
+                fcntl.ioctl(mfd, UI_SET_RELBIT, rel)
+            setup = UinputSetup()
+            setup.id = InputId(BUS_USB, 0x045E, 0x028F, 0x0100)
+            setup.name = b"Armada Touch Gyro Aim"
+            setup.ff_effects_max = 0
+            fcntl.ioctl(mfd, UI_DEV_SETUP, setup)
+            fcntl.ioctl(mfd, UI_DEV_CREATE)
+            self.mouse_fd = mfd
+        except OSError:
+            pass
+
+    def emit_state(
+        self,
+        lx: int,
+        ly: int,
+        rx: int,
+        ry: int,
+        l2: int,
+        r2: int,
+        hat_x: int,
+        hat_y: int,
+        buttons: set[int],
+    ) -> None:
+        if self.fd < 0:
+            return
+        packets = bytearray()
+        axes = {
+            ABS_X: lx,
+            ABS_Y: ly,
+            ABS_RX: rx,
+            ABS_RY: ry,
+            ABS_Z: l2,
+            ABS_RZ: r2,
+            ABS_HAT0X: hat_x,
+            ABS_HAT0Y: hat_y,
+        }
+        for code, val in axes.items():
+            if self._last_axes.get(code) != val:
+                self._last_axes[code] = val
+                packets.extend(struct.pack(INPUT_EVENT_FMT, 0, 0, EV_ABS, code, val))
+
+        released = self._last_buttons - buttons
+        pressed = buttons - self._last_buttons
+        for key in released:
+            packets.extend(struct.pack(INPUT_EVENT_FMT, 0, 0, EV_KEY, key, 0))
+        for key in pressed:
+            packets.extend(struct.pack(INPUT_EVENT_FMT, 0, 0, EV_KEY, key, 1))
+        self._last_buttons = set(buttons)
+
+        if packets:
+            packets.extend(struct.pack(INPUT_EVENT_FMT, 0, 0, EV_SYN, SYN_REPORT, 0))
+            try:
+                os.write(self.fd, packets)
+            except OSError:
+                pass
+
+    def emit_mouse_rel(self, dx: int, dy: int) -> None:
+        if self.mouse_fd < 0 or (dx == 0 and dy == 0):
+            return
+        packets = bytearray()
+        if dx != 0:
+            packets.extend(struct.pack(INPUT_EVENT_FMT, 0, 0, EV_REL, REL_X, dx))
+        if dy != 0:
+            packets.extend(struct.pack(INPUT_EVENT_FMT, 0, 0, EV_REL, REL_Y, dy))
+        packets.extend(struct.pack(INPUT_EVENT_FMT, 0, 0, EV_SYN, SYN_REPORT, 0))
+        try:
+            os.write(self.mouse_fd, packets)
+        except OSError:
+            pass
+
+    def drain_ff_events(self, now: float, game_rumble_enabled: bool) -> None:
+        if self.fd < 0 or fcntl is None:
+            return
+        while True:
+            try:
+                chunk = os.read(self.fd, INPUT_EVENT_SIZE * 16)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not chunk:
+                break
+            for offset in range(0, len(chunk) - INPUT_EVENT_SIZE + 1, INPUT_EVENT_SIZE):
+                _, _, ev_type, ev_code, ev_val = struct.unpack_from(INPUT_EVENT_FMT, chunk, offset)
+                if ev_type == EV_UINPUT and ev_code == UI_FF_UPLOAD:
+                    up = UinputFFUpload()
+                    up.request_id = ev_val
+                    try:
+                        fcntl.ioctl(self.fd, UI_BEGIN_FF_UPLOAD, up, True)
+                        eff = up.effect
+                        self.haptics.upload_effect(
+                            int(eff.id),
+                            int(eff.type),
+                            int(eff.u.rumble.strong_magnitude),
+                            int(eff.u.rumble.weak_magnitude),
+                            int(eff.u.periodic.magnitude),
+                            int(eff.replay.length),
+                            int(eff.replay.delay),
+                        )
+                        up.retval = 0
+                        fcntl.ioctl(self.fd, UI_END_FF_UPLOAD, up, True)
+                    except OSError:
+                        pass
+                elif ev_type == EV_UINPUT and ev_code == UI_FF_ERASE:
+                    er = UinputFFErase()
+                    er.request_id = ev_val
+                    try:
+                        fcntl.ioctl(self.fd, UI_BEGIN_FF_ERASE, er, True)
+                        self.haptics.erase_effect(int(er.effect_id), now)
+                        er.retval = 0
+                        fcntl.ioctl(self.fd, UI_END_FF_ERASE, er, True)
+                    except OSError:
+                        pass
+                elif ev_type == EV_FF:
+                    if ev_code == FF_GAIN:
+                        self.haptics.set_gain(ev_val)
+                    else:
+                        self.haptics.play_effect(ev_code, ev_val, now, game_rumble_enabled)
+
+    def release_all(self) -> None:
+        self.emit_state(0, 0, 0, 0, 0, 0, 0, 0, set())
+
+    def close(self) -> None:
+        self.release_all()
+        for attr in ("fd", "mouse_fd"):
+            cur = getattr(self, attr)
+            if cur >= 0:
+                if fcntl is not None:
+                    try:
+                        fcntl.ioctl(cur, UI_DEV_DESTROY)
+                    except OSError:
+                        pass
+                try:
+                    os.close(cur)
+                except OSError:
+                    pass
+                setattr(self, attr, -1)
+
+
+class SoftwareSurfaceRenderer:
+    available = True
+
+    @staticmethod
+    def _premul(r: float, g: float, b: float, a: float) -> int:
+        ca = clamp(a, 0.0, 1.0)
+        ai = clamp_int(int(round(ca * 255.0)), 0, 255)
+        ri = clamp_int(int(round(clamp(r, 0.0, 1.0) * ca * 255.0)), 0, 255)
+        gi = clamp_int(int(round(clamp(g, 0.0, 1.0) * ca * 255.0)), 0, 255)
+        bi = clamp_int(int(round(clamp(b, 0.0, 1.0) * ca * 255.0)), 0, 255)
+        return (ai << 24) | (ri << 16) | (gi << 8) | bi
+
+    def draw(
+        self,
+        buf_array,
+        win_x: int,
+        win_y: int,
+        win_w: int,
+        win_h: int,
+        controls: list[ControlSpec],
+        frame: GamepadFrame,
+        opacity_pct: int,
+        clip_rect: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        if clip_rect is None:
+            x0, y0, x1, y1 = 0, 0, win_w, win_h
+        else:
+            rx, ry, rw, rh = clip_rect
+            x0 = clamp_int(rx, 0, win_w)
+            y0 = clamp_int(ry, 0, win_h)
+            x1 = clamp_int(rx + rw, 0, win_w)
+            y1 = clamp_int(ry + rh, 0, win_h)
+
+        for py in range(y0, y1):
+            row = py * win_w
+            for px in range(x0, x1):
+                buf_array[row + px] = 0
+
+        alpha = clamp(opacity_pct / 100.0, 0.15, 0.95)
+        base_px = self._premul(0.07, 0.10, 0.14, 0.52 * alpha)
+        active_px = self._premul(0.20, 0.62, 0.92, min(0.92, 0.78 * alpha + 0.18))
+        rim_px = self._premul(0.86, 0.91, 0.97, min(0.95, 0.68 * alpha))
+        active_rim_px = self._premul(0.52, 0.85, 1.0, min(1.0, 0.92 * alpha + 0.12))
+
+        def fill_disc(cx: float, cy: float, rad: float, fill_col: int, border_col: int) -> None:
+            bx0 = max(x0, int(cx - rad - 2))
+            by0 = max(y0, int(cy - rad - 2))
+            bx1 = min(x1, int(cx + rad + 3))
+            by1 = min(y1, int(cy + rad + 3))
+            r_outer2 = rad * rad
+            r_inner2 = max(0.0, rad - 2.2) ** 2
+            for yy in range(by0, by1):
+                dy2 = (yy - cy) ** 2
+                row = yy * win_w
+                for xx in range(bx0, bx1):
+                    d2 = (xx - cx) ** 2 + dy2
+                    if d2 <= r_outer2:
+                        buf_array[row + xx] = fill_col if d2 <= r_inner2 else border_col
+
+        def fill_box(cx: float, cy: float, rx_b: float, ry_b: float, fill_col: int, border_col: int) -> None:
+            bx0 = max(x0, int(cx - rx_b))
+            by0 = max(y0, int(cy - ry_b))
+            bx1 = min(x1, int(cx + rx_b + 1))
+            by1 = min(y1, int(cy + ry_b + 1))
+            for yy in range(by0, by1):
+                edge_y = (yy - by0) < 2 or (by1 - 1 - yy) < 2
+                row = yy * win_w
+                for xx in range(bx0, bx1):
+                    edge = edge_y or (xx - bx0) < 2 or (bx1 - 1 - xx) < 2
+                    buf_array[row + xx] = border_col if edge else fill_col
+
+        for ctrl in controls:
+            active = ctrl.id in frame.pressed_ids
+            cx = ctrl.cx - win_x
+            cy = ctrl.cy - win_y
+            f_col = active_px if active else base_px
+            r_col = active_rim_px if active else rim_px
+            if ctrl.kind == "stick":
+                if ctrl.id == "left_stick" and frame.left_stick_origin is not None:
+                    cx = frame.left_stick_origin[0] - win_x
+                    cy = frame.left_stick_origin[1] - win_y
+                off = frame.left_stick_offset if ctrl.id == "left_stick" else frame.right_stick_offset
+                fill_disc(cx, cy, ctrl.rx, base_px, r_col)
+                fill_disc(cx + off[0], cy + off[1], ctrl.rx * 0.42, f_col, r_col)
+            elif ctrl.kind in ("button", "dpad"):
+                fill_disc(cx, cy, ctrl.rx, f_col, r_col)
+            else:
+                fill_box(cx, cy, ctrl.rx, ctrl.ry, f_col, r_col)
+
+
+class CairoSurfaceRenderer:
+    def __init__(self) -> None:
+        self._cairo = None
+        try:
+            lib = ctypes.CDLL("libcairo.so.2")
+            lib.cairo_image_surface_create_for_data.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            lib.cairo_image_surface_create_for_data.restype = ctypes.c_void_p
+            lib.cairo_surface_destroy.argtypes = [ctypes.c_void_p]
+            lib.cairo_surface_flush.argtypes = [ctypes.c_void_p]
+            lib.cairo_create.argtypes = [ctypes.c_void_p]
+            lib.cairo_create.restype = ctypes.c_void_p
+            lib.cairo_destroy.argtypes = [ctypes.c_void_p]
+            lib.cairo_set_operator.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.cairo_set_source_rgba.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+            ]
+            lib.cairo_set_line_width.argtypes = [ctypes.c_void_p, ctypes.c_double]
+            lib.cairo_arc.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+            ]
+            lib.cairo_rectangle.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+                ctypes.c_double,
+            ]
+            lib.cairo_clip.argtypes = [ctypes.c_void_p]
+            lib.cairo_reset_clip.argtypes = [ctypes.c_void_p]
+            lib.cairo_new_path.argtypes = [ctypes.c_void_p]
+            lib.cairo_new_sub_path.argtypes = [ctypes.c_void_p]
+            lib.cairo_close_path.argtypes = [ctypes.c_void_p]
+            lib.cairo_move_to.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double]
+            lib.cairo_line_to.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double]
+            lib.cairo_paint.argtypes = [ctypes.c_void_p]
+            lib.cairo_fill.argtypes = [ctypes.c_void_p]
+            lib.cairo_fill_preserve.argtypes = [ctypes.c_void_p]
+            lib.cairo_stroke.argtypes = [ctypes.c_void_p]
+            lib.cairo_select_font_face.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+            lib.cairo_set_font_size.argtypes = [ctypes.c_void_p, ctypes.c_double]
+            lib.cairo_show_text.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+
+            class TextExtents(ctypes.Structure):
+                _fields_ = [
+                    ("x_bearing", ctypes.c_double),
+                    ("y_bearing", ctypes.c_double),
+                    ("width", ctypes.c_double),
+                    ("height", ctypes.c_double),
+                    ("x_advance", ctypes.c_double),
+                    ("y_advance", ctypes.c_double),
+                ]
+
+            lib.cairo_text_extents.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(TextExtents)]
+            self._TextExtents = TextExtents
+            self._cairo = lib
+        except OSError:
+            self._cairo = None
+
+    @property
+    def available(self) -> bool:
+        return self._cairo is not None
+
+    def _rounded_rect(self, cr: int, x: float, y: float, w: float, h: float, r: float) -> None:
+        c = self._cairo
+        r = min(r, w * 0.5, h * 0.5)
+        c.cairo_new_sub_path(cr)
+        c.cairo_arc(cr, x + w - r, y + r, r, -math.pi * 0.5, 0.0)
+        c.cairo_arc(cr, x + w - r, y + h - r, r, 0.0, math.pi * 0.5)
+        c.cairo_arc(cr, x + r, y + h - r, r, math.pi * 0.5, math.pi)
+        c.cairo_arc(cr, x + r, y + r, r, math.pi, math.pi * 1.5)
+        c.cairo_close_path(cr)
+
+    def _centered_text(self, cr: int, cx: float, cy: float, text: str, size: float, rgba: tuple[float, float, float, float]) -> None:
+        c = self._cairo
+        raw = text.encode("utf-8")
+        c.cairo_select_font_face(cr, b"Noto Sans", 0, 1)
+        c.cairo_set_font_size(cr, size)
+        ext = self._TextExtents()
+        c.cairo_text_extents(cr, raw, ctypes.byref(ext))
+        tx = cx - (ext.width * 0.5 + ext.x_bearing)
+        ty = cy - (ext.height * 0.5 + ext.y_bearing)
+        c.cairo_set_source_rgba(cr, *rgba)
+        c.cairo_move_to(cr, tx, ty)
+        c.cairo_show_text(cr, raw)
+
+    def draw(
+        self,
+        buf_ptr: int,
+        win_x: int,
+        win_y: int,
+        win_w: int,
+        win_h: int,
+        controls: list[ControlSpec],
+        frame: GamepadFrame,
+        opacity_pct: int,
+        clip_rect: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        c = self._cairo
+        if c is None:
+            return
+        surf = c.cairo_image_surface_create_for_data(buf_ptr, 0, win_w, win_h, win_w * 4)
+        cr = c.cairo_create(surf)
+        try:
+            if clip_rect is not None:
+                rx, ry, rw, rh = clip_rect
+                c.cairo_rectangle(cr, float(rx), float(ry), float(rw), float(rh))
+                c.cairo_clip(cr)
+
+            # Clear target region with CAIRO_OPERATOR_CLEAR (0), then switch to OVER (2).
+            c.cairo_set_operator(cr, 0)
+            c.cairo_paint(cr)
+            c.cairo_set_operator(cr, 2)
+
+            alpha = clamp(opacity_pct / 100.0, 0.15, 0.95)
+            base_fill = (0.07, 0.10, 0.14, 0.52 * alpha)
+            active_fill = (0.20, 0.62, 0.92, min(0.92, 0.78 * alpha + 0.18))
+            rim = (0.86, 0.91, 0.97, min(0.95, 0.68 * alpha))
+            active_rim = (0.52, 0.85, 1.0, min(1.0, 0.92 * alpha + 0.12))
+            glyph = (0.96, 0.98, 1.0, min(0.98, 0.86 * alpha + 0.10))
+
+            for ctrl in controls:
+                active = ctrl.id in frame.pressed_ids
+                cx = ctrl.cx - win_x
+                cy = ctrl.cy - win_y
+
+                if ctrl.kind == "stick":
+                    if ctrl.id == "left_stick" and frame.left_stick_origin is not None:
+                        cx = frame.left_stick_origin[0] - win_x
+                        cy = frame.left_stick_origin[1] - win_y
+                    off = frame.left_stick_offset if ctrl.id == "left_stick" else frame.right_stick_offset
+                    c.cairo_new_path(cr)
+                    c.cairo_arc(cr, cx, cy, ctrl.rx, 0.0, math.tau)
+                    c.cairo_set_source_rgba(cr, 0.06, 0.09, 0.13, 0.34 * alpha)
+                    c.cairo_fill_preserve(cr)
+                    c.cairo_set_line_width(cr, 2.0)
+                    c.cairo_set_source_rgba(cr, *(active_rim if active else rim))
+                    c.cairo_stroke(cr)
+
+                    puck_r = ctrl.rx * 0.42
+                    c.cairo_new_path(cr)
+                    c.cairo_arc(cr, cx + off[0], cy + off[1], puck_r, 0.0, math.tau)
+                    c.cairo_set_source_rgba(cr, *(active_fill if active else (0.14, 0.19, 0.25, 0.66 * alpha)))
+                    c.cairo_fill_preserve(cr)
+                    c.cairo_set_line_width(cr, 2.0)
+                    c.cairo_set_source_rgba(cr, *(active_rim if active else rim))
+                    c.cairo_stroke(cr)
+
+                elif ctrl.kind == "dpad":
+                    arm = ctrl.rx * 0.34
+                    rad = ctrl.rx
+                    c.cairo_new_path(cr)
+                    c.cairo_arc(cr, cx, cy, rad, 0.0, math.tau)
+                    c.cairo_set_source_rgba(cr, 0.06, 0.09, 0.13, 0.30 * alpha)
+                    c.cairo_fill(cr)
+
+                    arms = (
+                        (0, -1, cx - arm, cy - rad * 0.90, arm * 2.0, rad * 0.62),
+                        (0, 1, cx - arm, cy + rad * 0.28, arm * 2.0, rad * 0.62),
+                        (-1, 0, cx - rad * 0.90, cy - arm, rad * 0.62, arm * 2.0),
+                        (1, 0, cx + rad * 0.28, cy - arm, rad * 0.62, arm * 2.0),
+                    )
+                    for hx, hy, ax0, ay0, aw, ah in arms:
+                        dir_on = (hx != 0 and frame.hat_x == hx) or (hy != 0 and frame.hat_y == hy)
+                        self._rounded_rect(cr, ax0, ay0, aw, ah, arm * 0.32)
+                        c.cairo_set_source_rgba(cr, *(active_fill if dir_on else base_fill))
+                        c.cairo_fill_preserve(cr)
+                        c.cairo_set_line_width(cr, 1.8)
+                        c.cairo_set_source_rgba(cr, *(active_rim if dir_on else rim))
+                        c.cairo_stroke(cr)
+
+                elif ctrl.kind == "button":
+                    c.cairo_new_path(cr)
+                    c.cairo_arc(cr, cx, cy, ctrl.rx, 0.0, math.tau)
+                    c.cairo_set_source_rgba(cr, *(active_fill if active else base_fill))
+                    c.cairo_fill_preserve(cr)
+                    c.cairo_set_line_width(cr, 2.2)
+                    c.cairo_set_source_rgba(cr, *(active_rim if active else rim))
+                    c.cairo_stroke(cr)
+                    self._centered_text(cr, cx, cy, ctrl.label, ctrl.rx * 0.88, glyph)
+
+                else:
+                    w_box = ctrl.rx * 2.0
+                    h_box = ctrl.ry * 2.0
+                    corner = ctrl.ry * (0.95 if ctrl.kind == "pill" else 0.55)
+                    self._rounded_rect(cr, cx - ctrl.rx, cy - ctrl.ry, w_box, h_box, corner)
+                    c.cairo_set_source_rgba(cr, *(active_fill if active else base_fill))
+                    c.cairo_fill_preserve(cr)
+                    c.cairo_set_line_width(cr, 1.8)
+                    c.cairo_set_source_rgba(cr, *(active_rim if active else rim))
+                    c.cairo_stroke(cr)
+                    label = "..." if ctrl.id == "qam" else ctrl.label
+                    font_sz = ctrl.ry * (0.86 if len(label) <= 3 else 0.64)
+                    self._centered_text(cr, cx, cy, label, font_sz, glyph)
+
+            c.cairo_surface_flush(surf)
+        finally:
+            c.cairo_destroy(cr)
+            c.cairo_surface_destroy(surf)
+
+
+def discover_gamescope_display() -> str | None:
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    gs_env = Path(runtime) / "gamescope-environment"
+    if gs_env.is_file():
+        try:
+            for line in gs_env.read_text(encoding="utf-8").splitlines():
+                if line.startswith("DISPLAY="):
+                    val = line.split("=", 1)[1].strip()
+                    if val:
+                        return val
+        except OSError:
+            pass
+    if os.environ.get("DISPLAY"):
+        return os.environ["DISPLAY"]
+    for sock in sorted(glob.glob("/tmp/.X11-unix/X*")):
+        num = Path(sock).name[1:]
+        if num.isdigit():
+            return f":{num}"
+    return None
+
+
+class XVisualInfo(ctypes.Structure):
+    _fields_ = [
+        ("visual", ctypes.c_void_p),
+        ("visualid", ctypes.c_ulong),
+        ("screen", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("c_class", ctypes.c_int),
+        ("red_mask", ctypes.c_ulong),
+        ("green_mask", ctypes.c_ulong),
+        ("blue_mask", ctypes.c_ulong),
+        ("colormap_size", ctypes.c_int),
+        ("bits_per_rgb", ctypes.c_int),
+    ]
+
+
+class XSetWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("background_pixmap", ctypes.c_ulong),
+        ("background_pixel", ctypes.c_ulong),
+        ("border_pixmap", ctypes.c_ulong),
+        ("border_pixel", ctypes.c_ulong),
+        ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int),
+        ("event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int),
+        ("colormap", ctypes.c_ulong),
+        ("cursor", ctypes.c_ulong),
+    ]
+
+
+class XImage(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("xoffset", ctypes.c_int),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_void_p),
+        ("byte_order", ctypes.c_int),
+        ("bitmap_unit", ctypes.c_int),
+        ("bitmap_bit_order", ctypes.c_int),
+        ("bitmap_pad", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("bytes_per_line", ctypes.c_int),
+        ("bits_per_pixel", ctypes.c_int),
+        ("red_mask", ctypes.c_ulong),
+        ("green_mask", ctypes.c_ulong),
+        ("blue_mask", ctypes.c_ulong),
+        ("obdata", ctypes.c_void_p),
+        ("_f_create", ctypes.c_void_p),
+        ("_f_destroy", ctypes.c_void_p),
+        ("_f_get_pixel", ctypes.c_void_p),
+        ("_f_put_pixel", ctypes.c_void_p),
+        ("_f_sub_image", ctypes.c_void_p),
+        ("_f_add_pixel", ctypes.c_void_p),
+    ]
+
+
+class XEventPad(ctypes.Union):
+    _fields_ = [("type", ctypes.c_int), ("pad", ctypes.c_long * 24)]
+
+
+class X11OverlayWindow:
+    def __init__(self) -> None:
+        self.display_name: str | None = None
+        self.dpy = None
+        self.x11 = None
+        self.xfixes = None
+        self.root = 0
+        self.screen = 0
+        self.screen_w = 2400
+        self.screen_h = 1080
+        self.win = 0
+        self.gc = None
+        self.colormap = 0
+        self.visual = None
+        self.win_x = 0
+        self.win_y = 0
+        self.win_w = 0
+        self.win_h = 0
+        self.mapped = False
+        self._buf = None
+        self._ximage = None
+        self._cairo_renderer = CairoSurfaceRenderer()
+        self._sw_renderer = SoftwareSurfaceRenderer()
+        self._atoms: dict[str, int] = {}
+        self._watched_overlays: set[int] = set()
+        self._x_err_handler = None
+        self.steam_ui_focused = False
+
+    def connect(self) -> bool:
+        disp = discover_gamescope_display()
+        if not disp:
+            return False
+        try:
+            x11 = ctypes.CDLL("libX11.so.6")
+            xfixes = ctypes.CDLL("libXfixes.so.3")
+        except OSError:
+            return False
+
+        err_cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        self._x_err_handler = err_cb_type(lambda _dpy, _ev: 0)
+        x11.XSetErrorHandler.argtypes = [err_cb_type]
+        x11.XSetErrorHandler.restype = ctypes.c_void_p
+        x11.XSetErrorHandler(self._x_err_handler)
+
+        x11.XQueryTree.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        x11.XQueryTree.restype = ctypes.c_int
+
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+        x11.XDefaultScreen.restype = ctypes.c_int
+        x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XRootWindow.restype = ctypes.c_ulong
+        x11.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XDisplayWidth.restype = ctypes.c_int
+        x11.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XDisplayHeight.restype = ctypes.c_int
+        x11.XConnectionNumber.argtypes = [ctypes.c_void_p]
+        x11.XConnectionNumber.restype = ctypes.c_int
+        x11.XPending.argtypes = [ctypes.c_void_p]
+        x11.XPending.restype = ctypes.c_int
+        x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.POINTER(XEventPad)]
+        x11.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XMatchVisualInfo.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(XVisualInfo)]
+        x11.XMatchVisualInfo.restype = ctypes.c_int
+        x11.XCreateColormap.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_int]
+        x11.XCreateColormap.restype = ctypes.c_ulong
+        x11.XCreateWindow.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+            ctypes.c_uint,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(XSetWindowAttributes),
+        ]
+        x11.XCreateWindow.restype = ctypes.c_ulong
+        x11.XDestroyWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x11.XMapRaised.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x11.XUnmapWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x11.XCreateGC.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+        x11.XCreateGC.restype = ctypes.c_void_p
+        x11.XFreeGC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        x11.XChangeProperty.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        x11.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_long,
+            ctypes.c_long,
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        x11.XGetWindowProperty.restype = ctypes.c_int
+        x11.XFree.argtypes = [ctypes.c_void_p]
+        x11.XCreateImage.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        x11.XCreateImage.restype = ctypes.POINTER(XImage)
+        x11.XPutImage.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_void_p,
+            ctypes.POINTER(XImage),
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+            ctypes.c_uint,
+        ]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+
+        xfixes.XFixesCreateRegion.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        xfixes.XFixesCreateRegion.restype = ctypes.c_ulong
+        xfixes.XFixesSetWindowShapeRegion.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        xfixes.XFixesDestroyRegion.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+
+        dpy = x11.XOpenDisplay(disp.encode("utf-8"))
+        if not dpy:
+            return False
+
+        screen = x11.XDefaultScreen(dpy)
+        vinfo = XVisualInfo()
+        if not x11.XMatchVisualInfo(dpy, screen, 32, 4, ctypes.byref(vinfo)):
+            x11.XCloseDisplay(dpy)
+            return False
+
+        self.display_name = disp
+        self.x11 = x11
+        self.xfixes = xfixes
+        self.dpy = dpy
+        self.screen = screen
+        self.root = x11.XRootWindow(dpy, screen)
+        self.screen_w = max(640, int(x11.XDisplayWidth(dpy, screen)))
+        self.screen_h = max(360, int(x11.XDisplayHeight(dpy, screen)))
+        self.visual = vinfo.visual
+        self.colormap = x11.XCreateColormap(dpy, self.root, self.visual, 0)
+
+        # PropertyChangeMask (1<<22) | StructureNotifyMask (1<<17) on root tracks Steam QAM focus.
+        x11.XSelectInput(dpy, self.root, (1 << 22) | (1 << 17))
+        self.refresh_focus_state()
+        return True
+
+    def fileno(self) -> int:
+        if self.dpy and self.x11:
+            return int(self.x11.XConnectionNumber(self.dpy))
+        return -1
+
+    def _atom(self, name: str) -> int:
+        cached = self._atoms.get(name)
+        if cached is not None:
+            return cached
+        val = int(self.x11.XInternAtom(self.dpy, name.encode("ascii"), 0))
+        self._atoms[name] = val
+        return val
+
+    def _read_window_cardinals(self, window_id: int, atom_name: str) -> list[int]:
+        if not self.dpy or not window_id:
+            return []
+        actual_type = ctypes.c_ulong()
+        actual_fmt = ctypes.c_int()
+        nitems = ctypes.c_ulong()
+        bytes_after = ctypes.c_ulong()
+        prop_ptr = ctypes.c_void_p()
+        rc = self.x11.XGetWindowProperty(
+            self.dpy,
+            window_id,
+            self._atom(atom_name),
+            0,
+            16,
+            0,
+            0,
+            ctypes.byref(actual_type),
+            ctypes.byref(actual_fmt),
+            ctypes.byref(nitems),
+            ctypes.byref(bytes_after),
+            ctypes.byref(prop_ptr),
+        )
+        if rc != 0 or not prop_ptr.value or nitems.value == 0:
+            if prop_ptr.value:
+                self.x11.XFree(prop_ptr)
+            return []
+        try:
+            if actual_fmt.value != 32:
+                return []
+            arr = ctypes.cast(prop_ptr, ctypes.POINTER(ctypes.c_ulong * nitems.value)).contents
+            return [int(v) for v in arr]
+        finally:
+            self.x11.XFree(prop_ptr)
+
+    def _steam_overlay_active(self) -> bool:
+        if not self.dpy:
+            return False
+        # Check focused window first, then any top-level STEAM_OVERLAY window with non-zero opacity.
+        focused_wins = self._read_window_cardinals(self.root, "GAMESCOPE_FOCUSED_WINDOW")
+        for fwin in focused_wins:
+            if fwin and fwin != self.win:
+                ov = self._read_window_cardinals(fwin, "STEAM_OVERLAY")
+                if ov and ov[0] != 0:
+                    return True
+
+        root_ret = ctypes.c_ulong()
+        parent_ret = ctypes.c_ulong()
+        children_ptr = ctypes.POINTER(ctypes.c_ulong)()
+        nchildren = ctypes.c_uint()
+        if not self.x11.XQueryTree(
+            self.dpy,
+            self.root,
+            ctypes.byref(root_ret),
+            ctypes.byref(parent_ret),
+            ctypes.byref(children_ptr),
+            ctypes.byref(nchildren),
+        ):
+            return False
+        try:
+            for idx in range(nchildren.value):
+                wid = int(children_ptr[idx])
+                if not wid or wid == self.win:
+                    continue
+                ov = self._read_window_cardinals(wid, "STEAM_OVERLAY")
+                if not ov or ov[0] == 0:
+                    continue
+                if wid not in self._watched_overlays:
+                    self._watched_overlays.add(wid)
+                    self.x11.XSelectInput(self.dpy, wid, 1 << 22)
+                opacity = self._read_window_cardinals(wid, "_NET_WM_WINDOW_OPACITY")
+                if opacity and (opacity[0] & 0xFFFFFFFF) > 0:
+                    return True
+                focus_prop = self._read_window_cardinals(wid, "STEAM_INPUT_FOCUS")
+                if focus_prop and focus_prop[0] != 0:
+                    return True
+        finally:
+            if children_ptr:
+                self.x11.XFree(ctypes.cast(children_ptr, ctypes.c_void_p))
+        return False
+
+    def refresh_focus_state(self) -> bool:
+        if not self.dpy:
+            return False
+        focused_apps = self._read_window_cardinals(self.root, "GAMESCOPE_FOCUSED_APP")
+        gfx_apps = self._read_window_cardinals(self.root, "GAMESCOPE_FOCUSED_APP_GFX")
+        if focused_apps:
+            app = focused_apps[0]
+            # AppID 769 (0x301) is Steam GamepadUI (Library, Home, Steam Menu, or Quick Access Menu).
+            if app in (0, STEAM_APPID_UI) or (gfx_apps and gfx_apps[0] == STEAM_APPID_UI):
+                self.steam_ui_focused = True
+                return True
+        self.steam_ui_focused = self._steam_overlay_active()
+        return self.steam_ui_focused
+
+    def drain_events(self) -> bool:
+        if not self.dpy:
+            return False
+        prev = self.steam_ui_focused
+        ev = XEventPad()
+        changed = False
+        while self.x11.XPending(self.dpy) > 0:
+            self.x11.XNextEvent(self.dpy, ctypes.byref(ev))
+            if ev.type in (22, 28):
+                changed = True
+        if changed:
+            self.screen_w = max(640, int(self.x11.XDisplayWidth(self.dpy, self.screen)))
+            self.screen_h = max(360, int(self.x11.XDisplayHeight(self.dpy, self.screen)))
+            self.refresh_focus_state()
+        return self.steam_ui_focused != prev
+
+    def ensure_window(self, controls: list[ControlSpec]) -> None:
+        if not self.dpy:
+            return
+        wx, wy, ww, wh = layout_window_geometry(controls, self.screen_w, self.screen_h)
+        if self.win and (wx, wy, ww, wh) == (self.win_x, self.win_y, self.win_w, self.win_h):
+            return
+        self._destroy_window()
+        self.win_x, self.win_y, self.win_w, self.win_h = wx, wy, ww, wh
+
+        attrs = XSetWindowAttributes()
+        attrs.background_pixel = 0
+        attrs.border_pixel = 0
+        attrs.override_redirect = 1
+        attrs.colormap = self.colormap
+        # CWBackPixel (1<<1) | CWBorderPixel (1<<3) | CWOverrideRedirect (1<<9) | CWColormap (1<<13)
+        mask = (1 << 1) | (1 << 3) | (1 << 9) | (1 << 13)
+        self.win = int(
+            self.x11.XCreateWindow(
+                self.dpy,
+                self.root,
+                wx,
+                wy,
+                ww,
+                wh,
+                0,
+                32,
+                1,
+                self.visual,
+                mask,
+                ctypes.byref(attrs),
+            )
+        )
+        self.gc = self.x11.XCreateGC(self.dpy, self.win, 0, None)
+
+        cardinal = 6
+        one = ctypes.c_ulong(1)
+        opaque = ctypes.c_ulong(0xFFFFFFFF)
+        self.x11.XChangeProperty(
+            self.dpy,
+            self.win,
+            self._atom("GAMESCOPE_EXTERNAL_OVERLAY"),
+            cardinal,
+            32,
+            0,
+            ctypes.byref(one),
+            1,
+        )
+        self.x11.XChangeProperty(
+            self.dpy,
+            self.win,
+            self._atom("_NET_WM_WINDOW_OPACITY"),
+            cardinal,
+            32,
+            0,
+            ctypes.byref(opaque),
+            1,
+        )
+
+        # Empty ShapeInput (2) region makes Xwayland pass any ungrabbed pointer events straight through.
+        empty_reg = self.xfixes.XFixesCreateRegion(self.dpy, None, 0)
+        self.xfixes.XFixesSetWindowShapeRegion(self.dpy, self.win, 2, 0, 0, empty_reg)
+        self.xfixes.XFixesDestroyRegion(self.dpy, empty_reg)
+
+        self._buf = (ctypes.c_uint32 * (ww * wh))()
+        self._ximage = self.x11.XCreateImage(
+            self.dpy,
+            self.visual,
+            32,
+            2,
+            0,
+            ctypes.cast(self._buf, ctypes.c_void_p),
+            ww,
+            wh,
+            32,
+            ww * 4,
+        )
+        self.mapped = False
+
+    def set_visible(self, visible: bool) -> None:
+        if not self.dpy or not self.win:
+            return
+        if visible and not self.mapped:
+            self.x11.XMapRaised(self.dpy, self.win)
+            self.x11.XFlush(self.dpy)
+            self.mapped = True
+        elif not visible and self.mapped:
+            self.x11.XUnmapWindow(self.dpy, self.win)
+            self.x11.XFlush(self.dpy)
+            self.mapped = False
+
+    def render_dirty(
+        self,
+        controls: list[ControlSpec],
+        control_map: dict[str, ControlSpec],
+        dirty_ids: set[str],
+        frame: GamepadFrame,
+        opacity_pct: int,
+    ) -> int:
+        # Emit zero X11 damage commits when nothing moved so Gamescope reuses its cached partial overlay.
+        if not self.dpy or not self.win or not self.mapped or not dirty_ids or self._buf is None:
+            return 0
+
+        buf_ptr = ctypes.addressof(self._buf)
+        use_cairo = self._cairo_renderer.available
+        if len(dirty_ids) >= len(controls):
+            if use_cairo:
+                self._cairo_renderer.draw(buf_ptr, self.win_x, self.win_y, self.win_w, self.win_h, controls, frame, opacity_pct, None)
+            else:
+                self._sw_renderer.draw(self._buf, self.win_x, self.win_y, self.win_w, self.win_h, controls, frame, opacity_pct, None)
+            self.x11.XPutImage(self.dpy, self.win, self.gc, self._ximage, 0, 0, 0, 0, self.win_w, self.win_h)
+            self.x11.XFlush(self.dpy)
+            return 1
+
+        rects: list[tuple[int, int, int, int]] = []
+        for cid in dirty_ids:
+            ctrl = control_map.get(cid)
+            if ctrl is None:
+                continue
+            bx, by, bw, bh = ctrl.dirty_box(pad=28)
+            rx0 = clamp_int(bx - self.win_x, 0, self.win_w)
+            ry0 = clamp_int(by - self.win_y, 0, self.win_h)
+            rx1 = clamp_int(bx + bw - self.win_x, 0, self.win_w)
+            ry1 = clamp_int(by + bh - self.win_y, 0, self.win_h)
+            if rx1 > rx0 and ry1 > ry0:
+                rects.append((rx0, ry0, rx1 - rx0, ry1 - ry0))
+
+        for rx, ry, rw, rh in rects:
+            if use_cairo:
+                self._cairo_renderer.draw(buf_ptr, self.win_x, self.win_y, self.win_w, self.win_h, controls, frame, opacity_pct, (rx, ry, rw, rh))
+            else:
+                self._sw_renderer.draw(self._buf, self.win_x, self.win_y, self.win_w, self.win_h, controls, frame, opacity_pct, (rx, ry, rw, rh))
+            self.x11.XPutImage(self.dpy, self.win, self.gc, self._ximage, rx, ry, rx, ry, rw, rh)
+
+        if rects:
+            self.x11.XFlush(self.dpy)
+        return len(rects)
+
+    def _destroy_window(self) -> None:
+        if not self.dpy:
+            return
+        if self._ximage:
+            # Detach Python-owned ctypes buffer before freeing XImage struct.
+            self._ximage.contents.data = None
+            self.x11.XFree(ctypes.cast(self._ximage, ctypes.c_void_p))
+            self._ximage = None
+        self._buf = None
+        if self.gc:
+            self.x11.XFreeGC(self.dpy, self.gc)
+            self.gc = None
+        if self.win:
+            self.x11.XDestroyWindow(self.dpy, self.win)
+            self.win = 0
+        self.mapped = False
+
+    def close(self) -> None:
+        self._destroy_window()
+        if self.dpy and self.x11:
+            self.x11.XCloseDisplay(self.dpy)
+        self.dpy = None
+
+
+class TouchDaemon:
+    def __init__(self, cfg_path: Path | None = None, sock_path: Path | None = None) -> None:
+        self.device_env = read_device_env()
+        self.enabled_default = default_enabled_for_device(self.device_env)
+        self.cfg_path = cfg_path or config_path()
+        self.sock_path = sock_path or socket_path()
+        self.config = load_config(self.cfg_path, self.enabled_default)
+
+        self.haptics_backend = None
+        self.haptics = HapticsProcessor(None)
+        self.gyro_backend = None
+        self.gyro = GyroProcessor(self.config["gyro_bias"])
+        self.uinput = VirtualGamepad(self.haptics)
+        self.overlay = X11OverlayWindow()
+
+        self.touch_fd = -1
+        self.touch_name: str | None = None
+        self.touch_grabbed = False
+        self.raw_w = 1080
+        self.raw_h = 2400
+        self.physical_controller = False
+        self._last_hw_check = 0.0
+        self._last_redraw = 0.0
+        self._last_gyro_ts = 0.0
+        self._pending_dirty: set[str] = set()
+
+        self.rotation_deg = resolve_rotation_deg(
+            self.config["rotation"],
+            self.device_env.get("ARMADA_PANEL_ORIENTATION", ""),
+            self.raw_w,
+            self.raw_h,
+            2400,
+            1080,
+        )
+        self.processor = MultiTouchProcessor(
+            screen_w=2400,
+            screen_h=1080,
+            rotation_deg=self.rotation_deg,
+            preset=self.config["preset"],
+            scale_pct=self.config["scale"],
+            left_stick_floating=self.config["left_stick_floating"],
+        )
+        self._running = True
+
+    def should_show_overlay(self) -> bool:
+        if not self.config["enabled"]:
+            return False
+        if self.processor.quick_hidden:
+            return False
+        if self.config["auto_hide_controller"] and self.physical_controller:
+            return False
+        if self.overlay.steam_ui_focused:
+            return False
+        return True
+
+    def _set_touch_grab(self, grab: bool) -> None:
+        if self.touch_fd < 0 or fcntl is None or grab == self.touch_grabbed:
+            return
+        try:
+            fcntl.ioctl(self.touch_fd, EVIOCGRAB, 1 if grab else 0)
+            self.touch_grabbed = grab
+        except OSError:
+            if not grab:
+                self.touch_grabbed = False
+
+    def _sync_visibility_and_grab(self) -> None:
+        active = self.should_show_overlay()
+        if not active:
+            self._set_touch_grab(False)
+            self.overlay.set_visible(False)
+            self.processor.reset_touches()
+            self.uinput.release_all()
+            self._pending_dirty.clear()
+        else:
+            self.overlay.ensure_window(self.processor.controls)
+            if not self.overlay.mapped:
+                self.processor.full_redraw_needed = True
+            self.overlay.set_visible(True)
+            self._set_touch_grab(True)
+            self._pending_dirty.update(self.processor.collect_dirty_controls())
+            self._flush_overlay(time.monotonic(), force=True)
+
+    def _flush_overlay(self, now: float, force: bool = False) -> None:
+        if not self._pending_dirty or not self.overlay.mapped:
+            return
+        # Cap continuous drag redraws at ~45 Hz; discrete press/release updates flush immediately.
+        discrete = any(cid not in ("left_stick", "right_stick") for cid in self._pending_dirty)
+        if not force and not discrete and (now - self._last_redraw) < 0.022:
+            return
+        self.overlay.render_dirty(
+            self.processor.controls,
+            self.processor.control_map,
+            self._pending_dirty,
+            self.processor.frame,
+            self.config["opacity"],
+        )
+        self._pending_dirty.clear()
+        self._last_redraw = now
+
+    def build_status(self) -> dict:
+        return {
+            "running": True,
+            "overlay_visible": bool(self.overlay.mapped and self.should_show_overlay()),
+            "steam_ui_focused": bool(self.overlay.steam_ui_focused),
+            "quick_hidden": bool(self.processor.quick_hidden),
+            "physical_controller_connected": bool(self.physical_controller),
+            "touch_supported": self.touch_name is not None,
+            "touch_device": self.touch_name,
+            "gyro_supported": self.gyro_backend is not None,
+            "gyro_backend": getattr(self.gyro_backend, "name", None),
+            "gyro_calibrating": bool(self.gyro.calibrating),
+            "gyro_calibrated": bool(self.gyro.calibrated),
+            "gyro_calibration_error": self.gyro.last_calibration_error or None,
+            "haptics_supported": self.haptics_backend is not None,
+            "haptics_backend": getattr(self.haptics_backend, "name", None),
+            "display": self.overlay.display_name,
+            "resolution": [self.processor.screen_w, self.processor.screen_h],
+            "rotation_deg": self.rotation_deg,
+        }
+
+    def handle_ipc_request(self, req: dict, now: float | None = None) -> dict:
+        ts = time.monotonic() if now is None else now
+        cmd = str(req.get("cmd") or "")
+
+        if cmd == "get_state":
+            return {"ok": True, "config": dict(self.config), "status": self.build_status()}
+
+        if cmd == "patch_config":
+            changes = req.get("changes")
+            if not isinstance(changes, dict):
+                return {"ok": False, "error": "invalid changes payload"}
+            merged = dict(self.config)
+            merged.update(changes)
+            next_cfg = normalize_config(merged, self.enabled_default)
+            prev_opacity = self.config["opacity"]
+            self.config = next_cfg
+            self.gyro.bias = list(self.config["gyro_bias"])
+            save_config(self.config, self.cfg_path)
+
+            self.rotation_deg = resolve_rotation_deg(
+                self.config["rotation"],
+                self.device_env.get("ARMADA_PANEL_ORIENTATION", ""),
+                self.raw_w,
+                self.raw_h,
+                self.processor.screen_w,
+                self.processor.screen_h,
+            )
+            if self.config["enabled"]:
+                self.processor.quick_hidden = False
+            layout_changed = self.processor.update_config(self.config, self.rotation_deg)
+            if layout_changed or self.config["opacity"] != prev_opacity:
+                self.overlay.ensure_window(self.processor.controls)
+                self.processor.full_redraw_needed = True
+            if not self.config["game_rumble"]:
+                self.haptics.sync(ts, False)
+            self._sync_visibility_and_grab()
+            self._pending_dirty.update(self.processor.collect_dirty_controls())
+            self._flush_overlay(ts, force=True)
+            return {"ok": True, "config": dict(self.config), "status": self.build_status()}
+
+        if cmd == "test_vibration":
+            amp = self.haptics.trigger_pulse("test", self.config["haptic_level"], ts)
+            return {
+                "ok": True,
+                "triggered": bool(self.haptics_backend is not None and amp > 0.0),
+                "config": dict(self.config),
+                "status": self.build_status(),
+            }
+
+        if cmd == "calibrate_gyro":
+            if self.gyro_backend is None:
+                return {"ok": False, "error": "No gyroscope detected on this device."}
+            self.gyro.start_calibration(ts, duration_sec=1.5)
+            return {"ok": True, "config": dict(self.config), "status": self.build_status()}
+
+        if cmd == "toggle_quick_hide":
+            self.processor.quick_hidden = not self.processor.quick_hidden
+            self._sync_visibility_and_grab()
+            return {"ok": True, "config": dict(self.config), "status": self.build_status()}
+
+        return {"ok": False, "error": f"unknown command: {cmd}"}
+
+    def _probe_hardware(self, sel: selectors.BaseSelector) -> None:
+        now = time.monotonic()
+        if (now - self._last_hw_check) < 2.5:
+            return
+        self._last_hw_check = now
+
+        if self.overlay.dpy is None and self.overlay.connect():
+            self.processor.screen_w = self.overlay.screen_w
+            self.processor.screen_h = self.overlay.screen_h
+            self.rotation_deg = resolve_rotation_deg(
+                self.config["rotation"],
+                self.device_env.get("ARMADA_PANEL_ORIENTATION", ""),
+                self.raw_w,
+                self.raw_h,
+                self.overlay.screen_w,
+                self.overlay.screen_h,
+            )
+            self.processor.rotation_deg = self.rotation_deg
+            self.processor.rebuild_layout()
+            xfd = self.overlay.fileno()
+            if xfd >= 0:
+                sel.register(xfd, selectors.EVENT_READ, "x11")
+
+        if self.touch_fd < 0:
+            found = discover_touchscreen(self.device_env.get("ARMADA_PRIMARY_TOUCHSCREEN", ""))
+            if found is not None:
+                fd, name, ax, ay, max_slots = found
+                self.touch_fd = fd
+                self.touch_name = name
+                self.raw_w = ax.maximum - ax.minimum + 1
+                self.raw_h = ay.maximum - ay.minimum + 1
+                self.rotation_deg = resolve_rotation_deg(
+                    self.config["rotation"],
+                    self.device_env.get("ARMADA_PANEL_ORIENTATION", ""),
+                    self.raw_w,
+                    self.raw_h,
+                    self.processor.screen_w,
+                    self.processor.screen_h,
+                )
+                self.processor.x_min, self.processor.x_max = ax.minimum, ax.maximum
+                self.processor.y_min, self.processor.y_max = ay.minimum, ay.maximum
+                self.processor.rotation_deg = self.rotation_deg
+                self.processor.slots = [TouchSlot() for _ in range(max_slots)]
+                sel.register(fd, selectors.EVENT_READ, "touch")
+
+        if self.haptics_backend is None:
+            self.haptics_backend = discover_haptics_backend()
+            self.haptics.backend = self.haptics_backend
+
+        if self.gyro_backend is None:
+            self.gyro_backend = discover_gyro_backend()
+            if isinstance(self.gyro_backend, EvdevGyroBackend) and self.gyro_backend.fd >= 0:
+                sel.register(self.gyro_backend.fd, selectors.EVENT_READ, "gyro")
+
+        if self.uinput.fd < 0 and self.uinput.open():
+            sel.register(self.uinput.fd, selectors.EVENT_READ, "uinput")
+
+        prev_ctrl = self.physical_controller
+        self.physical_controller = has_physical_gamepad()
+        if self.physical_controller != prev_ctrl or (self.overlay.dpy and not self.overlay.mapped and self.should_show_overlay()):
+            self._sync_visibility_and_grab()
+
+    def _handle_touch_readable(self, sel: selectors.BaseSelector, now: float) -> None:
+        if self.touch_fd < 0:
+            return
+        while True:
+            try:
+                chunk = os.read(self.touch_fd, INPUT_EVENT_SIZE * 64)
+            except BlockingIOError:
+                break
+            except OSError as err:
+                if err.errno == errno.ENODEV:
+                    try:
+                        sel.unregister(self.touch_fd)
+                    except Exception:
+                        pass
+                    try:
+                        os.close(self.touch_fd)
+                    except OSError:
+                        pass
+                    self.touch_fd = -1
+                    self.touch_name = None
+                    self.touch_grabbed = False
+                    self.processor.reset_touches()
+                    self.uinput.release_all()
+                break
+            if not chunk:
+                break
+            for offset in range(0, len(chunk) - INPUT_EVENT_SIZE + 1, INPUT_EVENT_SIZE):
+                _, _, ev_type, ev_code, ev_val = struct.unpack_from(INPUT_EVENT_FMT, chunk, offset)
+                prev_hidden = self.processor.quick_hidden
+                pulses = self.processor.process_event(ev_type, ev_code, ev_val, now)
+                if self.processor.quick_hidden != prev_hidden:
+                    self._sync_visibility_and_grab()
+                for kind in pulses:
+                    self.haptics.trigger_pulse(kind, self.config["haptic_level"], now)
+
+        self._emit_combined_controls(0.0, 0.0)
+        self._pending_dirty.update(self.processor.collect_dirty_controls())
+        self._flush_overlay(now)
+
+    def _emit_combined_controls(self, gyro_rx: float, gyro_ry: float) -> None:
+        if not self.should_show_overlay():
+            return
+        f = self.processor.frame
+        lx = clamp_int(int(round(f.lx * 32767.0)), -32767, 32767)
+        ly = clamp_int(int(round(f.ly * 32767.0)), -32767, 32767)
+        rx, ry = GyroProcessor.combine_right_stick(f.rx, f.ry, gyro_rx, gyro_ry)
+        self.uinput.emit_state(lx, ly, rx, ry, f.l2, f.r2, f.hat_x, f.hat_y, f.buttons)
+
+    def _step_gyro(self, now: float) -> None:
+        if self.gyro_backend is None:
+            return
+        want_gyro = self.gyro.calibrating or (
+            self.should_show_overlay()
+            and self.gyro.should_activate(
+                self.config["gyro_mode"],
+                self.processor.frame.right_stick_touched,
+                self.processor.frame.l2,
+            )
+        )
+        if not want_gyro and not isinstance(self.gyro_backend, EvdevGyroBackend):
+            self._last_gyro_ts = 0.0
+            return
+
+        sample = self.gyro_backend.poll_sample()
+        if sample is None:
+            return
+        dt = 0.005 if self._last_gyro_ts <= 0.0 else clamp(now - self._last_gyro_ts, 0.001, 0.05)
+        self._last_gyro_ts = now
+        f = self.processor.frame
+        grx, gry, rel_x, rel_y, cal_saved = self.gyro.feed_sample(
+            sample[0],
+            sample[1],
+            sample[2],
+            now,
+            dt,
+            self.config,
+            self.rotation_deg,
+            f.right_stick_touched,
+            f.l2,
+        )
+        if cal_saved:
+            self.config["gyro_bias"] = list(self.gyro.bias)
+            try:
+                save_config(self.config, self.cfg_path)
+            except OSError:
+                pass
+            return
+
+        if not self.should_show_overlay():
+            return
+        if rel_x != 0 or rel_y != 0:
+            self.uinput.emit_mouse_rel(rel_x, rel_y)
+        elif self.config["gyro_output"] == "right_stick":
+            self._emit_combined_controls(grx, gry)
+
+    def _compute_select_timeout(self, now: float) -> float:
+        if self._pending_dirty and self.overlay.mapped:
+            return 0.012
+        if self.gyro_backend is not None and (
+            self.gyro.calibrating
+            or (
+                self.should_show_overlay()
+                and self.gyro.should_activate(
+                    self.config["gyro_mode"],
+                    self.processor.frame.right_stick_touched,
+                    self.processor.frame.l2,
+                )
+            )
+        ):
+            return 0.005
+        if self.haptics.has_active_timers(now) or self.processor.has_pending_timers(now):
+            return 0.008
+        if self.overlay.dpy is None or self.touch_fd < 0:
+            return 1.0
+        return 2.5
+
+    def run(self) -> int:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+        sel = selectors.DefaultSelector()
+        ipc_sock = None
+
+        def _stop(_signum, _frame) -> None:
+            self._running = False
+
+        signal.signal(signal.SIGTERM, _stop)
+        signal.signal(signal.SIGINT, _stop)
+
+        try:
+            self.sock_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                self.sock_path.unlink()
+            except FileNotFoundError:
+                pass
+            ipc_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            ipc_sock.bind(str(self.sock_path))
+            os.chmod(self.sock_path, 0o600)
+            ipc_sock.listen(8)
+            ipc_sock.setblocking(False)
+            sel.register(ipc_sock, selectors.EVENT_READ, "ipc")
+
+            self._probe_hardware(sel)
+            self._sync_visibility_and_grab()
+
+            while self._running:
+                self._probe_hardware(sel)
+                now = time.monotonic()
+                timeout = self._compute_select_timeout(now)
+                events = sel.select(timeout=timeout)
+                now = time.monotonic()
+
+                for key, _ in events:
+                    tag = key.data
+                    if tag == "touch":
+                        self._handle_touch_readable(sel, now)
+                    elif tag == "uinput":
+                        self.uinput.drain_ff_events(now, self.config["game_rumble"])
+                    elif tag == "gyro":
+                        self._step_gyro(now)
+                    elif tag == "x11":
+                        if self.overlay.drain_events():
+                            self._sync_visibility_and_grab()
+                    elif tag == "ipc":
+                        self._accept_ipc(ipc_sock, now)
+
+                if not isinstance(self.gyro_backend, EvdevGyroBackend):
+                    self._step_gyro(now)
+                if self.processor.tick_timers(now):
+                    self._emit_combined_controls(0.0, 0.0)
+                self.haptics.sync(now, self.config["game_rumble"])
+                self._flush_overlay(now)
+        finally:
+            self._set_touch_grab(False)
+            self.haptics.stop_all()
+            if self.haptics_backend is not None:
+                self.haptics_backend.close()
+            if self.gyro_backend is not None:
+                self.gyro_backend.close()
+            self.uinput.close()
+            self.overlay.close()
+            if self.touch_fd >= 0:
+                try:
+                    os.close(self.touch_fd)
+                except OSError:
+                    pass
+            if ipc_sock is not None:
+                ipc_sock.close()
+            try:
+                self.sock_path.unlink()
+            except OSError:
+                pass
+            sel.close()
+        return 0
+
+    def _accept_ipc(self, server_sock: socket.socket, now: float) -> None:
+        try:
+            conn, _ = server_sock.accept()
+        except OSError:
+            return
+        with conn:
+            conn.settimeout(1.0)
+            try:
+                raw = b""
+                while b"\n" not in raw and len(raw) < 65536:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    raw += chunk
+                req = json.loads(raw.decode("utf-8").strip() or "{}")
+                resp = self.handle_ipc_request(req, now)
+            except Exception as err:
+                resp = {"ok": False, "error": str(err)}
+            try:
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+
+
+def main() -> int:
+    daemon = TouchDaemon()
+    return daemon.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

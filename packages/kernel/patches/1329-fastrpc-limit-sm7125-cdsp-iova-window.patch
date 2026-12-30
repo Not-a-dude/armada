@@ -1,20 +1,25 @@
-From: Armada Linux <armada@localhost>
+From: Not-a-dude <honkhonkovic842@gmail.com>
 Date: Thu, 26 Nov 2026 19:00:00 +0700
-Subject: [PATCH] misc: fastrpc: limit SM7125 CDSP IOVAs to firmware window
+Subject: [PATCH] misc: fastrpc: add SM7125 CDSP IOVA limit and poll mode
 
 SM7125 CDSP firmware uses a 0x80000000-0xf7ffffff FastRPC IOVA window.
 The mainline IOMMU DMA allocator otherwise places the first coherent buffer
 at 0xfffff000, outside that window. Limit the context-bank DMA bus address
 before any allocation; the generic FastRPC path remains unchanged.
+
+Hexagon 692 CDSP user-PD shells (fastrpc_shell_3 and fastrpc_shell_unsigned_3)
+also implement shared-memory FastRPC poll completion (0xdecaf), so advertise
+poll_mode_supported in sm7125_soc_data to allow low-latency synchronous RPCs
+via FASTRPC_IOCTL_SET_OPTION.
 ---
- Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml | 3 +++
- drivers/misc/fastrpc.c                                    | 13 +++++++++++++
- 2 files changed, 16 insertions(+)
+ Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml |  3 +++
+ drivers/misc/fastrpc.c                                   | 14 ++++++++++++++
+ 2 files changed, 17 insertions(+)
 
 diff --git a/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml b/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
 --- a/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
 +++ b/Documentation/devicetree/bindings/misc/qcom,fastrpc.yaml
-@@ -22,6 +22,9 @@ properties:
+@@ -22,6 +22,9 @@
        - enum:
            - qcom,kaanapali-fastrpc
            - qcom,fastrpc
@@ -35,7 +40,7 @@ diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
  	bool poll_mode_supported;
  };
  
-@@ -2510,6 +2511,10 @@
+@@ -2508,6 +2509,10 @@
  
  	if (cctx->domain_id == CDSP_DOMAIN_ID)
  		dma_bits = cctx->soc_data->dma_addr_bits_cdsp;
@@ -46,7 +51,7 @@ diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
  
  	if (sessions > 0) {
  		struct fastrpc_session_ctx *dup_sess;
-@@ -2620,6 +2625,13 @@
+@@ -2618,6 +2623,14 @@
  	.sid_pos = 32,
  	.dma_addr_bits_cdsp = 32,
  	.dma_addr_bits_default = 32,
@@ -57,10 +62,11 @@ diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
 +	.dma_addr_bits_cdsp = 32,
 +	.dma_addr_bits_default = 32,
 +	.dma_iova_limit_cdsp = 0xf7ffffff,
++	.poll_mode_supported = true,
  };
  
  /*
-@@ -2948,6 +2960,7 @@
+@@ -2946,6 +2959,7 @@
  
  static const struct of_device_id fastrpc_rpmsg_of_match[] = {
  	{ .compatible = "qcom,kaanapali-fastrpc", .data = &kaanapali_soc_data },

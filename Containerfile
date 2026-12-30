@@ -14,6 +14,7 @@ ARG GAMESCOPE_SESSION_REF
 ARG GAMESCOPE_SESSION_STEAM_REF
 ARG KWIN_REF
 ARG POWERDEVIL_REF
+ARG PLASMA_KEYBOARD_REF
 ARG PROTONTRICKS_REF
 ARG KERNEL_REF
 ARG INPUTPLUMBER_REF
@@ -60,6 +61,8 @@ FROM ${GAMESCOPE_SESSION_STEAM_REF} AS gamescope-session-steam
 FROM ${KWIN_REF} AS kwin
 
 FROM ${POWERDEVIL_REF} AS powerdevil
+
+FROM ${PLASMA_KEYBOARD_REF} AS plasma-keyboard
 
 FROM ${PROTONTRICKS_REF} AS protontricks
 
@@ -131,6 +134,11 @@ COPY decky/armada-emulation/package.json decky/armada-emulation/package-lock.jso
 RUN npm ci
 COPY decky/armada-emulation/ ./
 RUN npm test && npm run build
+WORKDIR /build/armada-touch
+COPY decky/armada-touch/package.json decky/armada-touch/package-lock.json ./
+RUN npm ci
+COPY decky/armada-touch/ ./
+RUN npm test && npm run build
 
 FROM scratch AS ctx
 COPY build_files /build_files/
@@ -152,6 +160,7 @@ RUN --mount=type=bind,from=ctx,source=/,target=/ctx \
     --mount=type=bind,from=gamescope-session-steam,source=/rpms,target=/packages/gamescope-session-steam \
     --mount=type=bind,from=kwin,source=/rpms,target=/packages/kwin \
     --mount=type=bind,from=powerdevil,source=/rpms,target=/packages/powerdevil \
+    --mount=type=bind,from=plasma-keyboard,source=/rpms,target=/packages/plasma-keyboard \
     --mount=type=bind,from=protontricks,source=/rpms,target=/packages/protontricks \
     --mount=type=bind,from=kernel,source=/kernel,target=/packages/kernel \
     --mount=type=bind,from=inputplumber,source=/rpms,target=/packages/inputplumber \
@@ -180,6 +189,7 @@ RUN --mount=type=bind,from=ctx,source=/,target=/ctx \
     --mount=type=bind,from=decky-build,source=/build/armada-control/dist,target=/packages/decky-dist \
     --mount=type=bind,from=decky-build,source=/build/armada-store/dist,target=/packages/decky-store-dist \
     --mount=type=bind,from=decky-build,source=/build/armada-emulation/dist,target=/packages/decky-emulation-dist \
+    --mount=type=bind,from=decky-build,source=/build/armada-touch/dist,target=/packages/decky-touch-dist \
     --mount=type=bind,from=armada-aurora,source=/rpms,target=/packages/armada-aurora \
     --mount=type=cache,dst=/var/cache \
     --mount=type=cache,dst=/var/log \
@@ -198,6 +208,7 @@ RUN --mount=from=armada-rootfs,target=/chunkah,ro \
         start=${SECONDS}; \
         chunkah build --verbose --compressed --compression-level 6 \
             --arch arm64 --max-layers 128 --source-date-epoch 0 \
+            --annotation "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --prune /sysroot/ \
             --label ostree.commit- --label ostree.final-diffid- \
             --config-str "${CHUNKAH_CONFIG_STR}" \

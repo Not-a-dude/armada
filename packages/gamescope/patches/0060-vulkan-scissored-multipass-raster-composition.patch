@@ -1,0 +1,940 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Not-a-dude <honkhonkovic842@gmail.com>
+Date: Tue, 29 Dec 2026 20:51:54 +0600
+Subject: [PATCH] vulkan: scissored multi-pass raster composition
+
+Composite non-LUT SDR frames inside a single dynamic render pass with per-layer positioned quads, scissors and fixed-function hardware alpha blending instead of evaluating every layer across the full screen in an uber-shader.
+
+Skip target clears with VK_ATTACHMENT_LOAD_OP_DONT_CARE when base layer 0 covers the entire output, use Adreno GMEM fast-clear for pillarbar/letterbar borders and cropped partial overlay renders, and prove in-bounds texture coverage per quad so TPL1 prefetch stays enabled.
+---
+ src/meson.build                     |   2 +
+ src/rendervulkan.cpp                | 515 +++++++++++++++++++++++-----
+ src/rendervulkan.hpp                |  27 +-
+ src/shaders/fs_composite_layer.frag |  72 ++++
+ src/shaders/vs_composite_layer.vert |  44 +++
+ 5 files changed, 566 insertions(+), 94 deletions(-)
+ create mode 100644 src/shaders/fs_composite_layer.frag
+ create mode 100644 src/shaders/vs_composite_layer.vert
+
+diff --git a/src/meson.build b/src/meson.build
+index d0f5b7f..7938bfc 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -76,6 +76,8 @@ shader_src = [
+   'shaders/vs_composite_blit.vert',
+   'shaders/fs_composite_blit.frag',
+   'shaders/fs_composite_fast.frag',
++  'shaders/vs_composite_layer.vert',
++  'shaders/fs_composite_layer.frag',
+ ]
+ 
+ spirv_shaders = glsl_generator.process(shader_src)
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index 1bd4ba6..d53b309 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -57,6 +57,8 @@
+ #include "vs_composite_blit.h"
+ #include "fs_composite_blit.h"
+ #include "fs_composite_fast.h"
++#include "vs_composite_layer.h"
++#include "fs_composite_layer.h"
+ 
+ #define A_CPU
+ #include "shaders/ffx_a.h"
+@@ -823,7 +825,7 @@ bool CVulkanDevice::createLayouts()
+ 			.binding = 0,
+ 			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+ 			.descriptorCount = 1,
+-			.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
++			.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+ 		},
+ 		VkDescriptorSetLayoutBinding {
+ 			.binding = 1,
+@@ -878,10 +880,18 @@ bool CVulkanDevice::createLayouts()
+ 		return false;
+ 	}
+ 
++	const VkPushConstantRange pushConstantRange = {
++		.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
++		.offset = 0,
++		.size = sizeof(RasterLayerPush_t),
++	};
++
+ 	VkPipelineLayoutCreateInfo pipelineLayoutCreateInfo = {
+ 		.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+ 		.setLayoutCount = 1,
+ 		.pSetLayouts = &m_descriptorSetLayout,
++		.pushConstantRangeCount = 1,
++		.pPushConstantRanges = &pushConstantRange,
+ 	};
+ 	
+ 	res = vk.CreatePipelineLayout(device(), &pipelineLayoutCreateInfo, nullptr, &m_pipelineLayout);
+@@ -1013,6 +1023,8 @@ bool CVulkanDevice::createShaders()
+ 	SHADER(FULLSCREEN_VS, vs_composite_blit);
+ 	SHADER(BLIT_FS, fs_composite_blit);
+ 	SHADER(BLIT_FAST_FS, fs_composite_fast);
++	SHADER(LAYER_VS, vs_composite_layer);
++	SHADER(LAYER_FS, fs_composite_layer);
+ #undef SHADER
+ 
+ 	for (uint32_t i = 0; i < shaderInfos.size(); i++)
+@@ -1139,9 +1151,9 @@ VkSampler CVulkanDevice::sampler( SamplerState key )
+ 	return ret;
+ }
+ 
+-VkPipeline CVulkanDevice::compilePipeline(uint32_t layerCount, uint32_t ycbcrMask, ShaderType type, uint32_t blur_layer_count, uint32_t composite_debug, uint32_t colorspace_mask, uint32_t output_eotf, bool itm_enable, VkFormat raster_format, uint32_t raster_state, uint32_t raster_ctm_mask)
++VkPipeline CVulkanDevice::compilePipeline(uint32_t layerCount, uint32_t ycbcrMask, ShaderType type, uint32_t blur_layer_count, uint32_t composite_debug, uint32_t colorspace_mask, uint32_t output_eotf, bool itm_enable, VkFormat raster_format, uint32_t raster_state, uint32_t raster_ctm_mask, uint32_t raster_blend_mode)
+ {
+-	const std::array<VkSpecializationMapEntry, 9> specializationEntries = {{
++	const std::array<VkSpecializationMapEntry, 10> specializationEntries = {{
+ 		{
+ 			.constantID = 0,
+ 			.offset     = sizeof(uint32_t) * 0,
+@@ -1181,6 +1193,7 @@ VkPipeline CVulkanDevice::compilePipeline(uint32_t layerCount, uint32_t ycbcrMas
+ 		},
+ 		{ .constantID = 8, .offset = sizeof(uint32_t) * 7, .size = sizeof(uint32_t) },
+ 		{ .constantID = 9, .offset = sizeof(uint32_t) * 8, .size = sizeof(uint32_t) },
++		{ .constantID = 10, .offset = sizeof(uint32_t) * 9, .size = sizeof(uint32_t) },
+ 	}};
+ 
+ 	struct {
+@@ -1193,6 +1206,7 @@ VkPipeline CVulkanDevice::compilePipeline(uint32_t layerCount, uint32_t ycbcrMas
+ 		uint32_t itm_enable;
+ 		uint32_t raster_state;
+ 		uint32_t raster_ctm_mask;
++		uint32_t raster_blend_mode;
+ 	} specializationData = {
+ 		.layerCount   = layerCount,
+ 		.ycbcrMask    = ycbcrMask,
+@@ -1203,6 +1217,7 @@ VkPipeline CVulkanDevice::compilePipeline(uint32_t layerCount, uint32_t ycbcrMas
+ 		.itm_enable = itm_enable,
+ 		.raster_state = raster_state,
+ 		.raster_ctm_mask = raster_ctm_mask,
++		.raster_blend_mode = raster_blend_mode,
+ 	};
+ 
+ 	VkSpecializationInfo specializationInfo = {
+@@ -1214,12 +1229,12 @@ VkPipeline CVulkanDevice::compilePipeline(uint32_t layerCount, uint32_t ycbcrMas
+ 
+ 	if (raster_format != VK_FORMAT_UNDEFINED)
+ 	{
+-		// Raster composite: fullscreen triangle, one colour attachment, dynamic rendering.
++		const ShaderType vsType = type == SHADER_TYPE_LAYER_FS ? SHADER_TYPE_LAYER_VS : SHADER_TYPE_FULLSCREEN_VS;
+ 		const std::array<VkPipelineShaderStageCreateInfo, 2> stages = {{
+ 			{
+ 				.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+ 				.stage = VK_SHADER_STAGE_VERTEX_BIT,
+-				.module = m_shaderModules[SHADER_TYPE_FULLSCREEN_VS],
++				.module = m_shaderModules[vsType],
+ 				.pName = "main",
+ 			},
+ 			{
+@@ -1260,9 +1275,17 @@ VkPipeline CVulkanDevice::compilePipeline(uint32_t layerCount, uint32_t ycbcrMas
+ 			.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+ 		};
+ 
+-		// Layers are blended in the shader, so the attachment just takes the result.
++		const VkBlendFactor srcColorFactor = raster_blend_mode == RASTER_BLEND_COVERAGE
++			? VK_BLEND_FACTOR_SRC_ALPHA
++			: VK_BLEND_FACTOR_ONE;
+ 		VkPipelineColorBlendAttachmentState blendAttachment = {
+-			.blendEnable = VK_FALSE,
++			.blendEnable = raster_blend_mode != RASTER_BLEND_NONE ? VK_TRUE : VK_FALSE,
++			.srcColorBlendFactor = srcColorFactor,
++			.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
++			.colorBlendOp = VK_BLEND_OP_ADD,
++			.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
++			.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
++			.alphaBlendOp = VK_BLEND_OP_ADD,
+ 			.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+ 		};
+ 
+@@ -1353,6 +1376,8 @@ void CVulkanDevice::compileAllPipelines(std::stop_token st)
+ 	SHADER(FULLSCREEN_VS, 0, 0, 0);
+ 	SHADER(BLIT_FS, 0, 0, 0);
+ 	SHADER(BLIT_FAST_FS, 0, 0, 0);
++	SHADER(LAYER_VS, 0, 0, 0);
++	SHADER(LAYER_FS, 0, 0, 0);
+ #undef SHADER
+ 
+ 	for (auto& info : pipelineInfos) {
+@@ -1381,18 +1406,18 @@ void CVulkanDevice::compileAllPipelines(std::stop_token st)
+ 
+ extern bool g_bSteamIsActiveWindow;
+ 
+-VkPipeline CVulkanDevice::pipeline(ShaderType type, uint32_t layerCount, uint32_t ycbcrMask, uint32_t blur_layers, uint32_t colorspace_mask, uint32_t output_eotf, bool itm_enable, VkFormat raster_format, uint32_t raster_state, uint32_t raster_ctm_mask)
++VkPipeline CVulkanDevice::pipeline(ShaderType type, uint32_t layerCount, uint32_t ycbcrMask, uint32_t blur_layers, uint32_t colorspace_mask, uint32_t output_eotf, bool itm_enable, VkFormat raster_format, uint32_t raster_state, uint32_t raster_ctm_mask, uint32_t raster_blend_mode)
+ {
+ 	uint32_t effective_debug = g_uCompositeDebug;
+ 	if ( g_bSteamIsActiveWindow )
+ 		effective_debug &= ~(CompositeDebugFlag::Heatmap | CompositeDebugFlag::Heatmap_MSWCG | CompositeDebugFlag::Heatmap_Hard);
+ 
+ 	std::lock_guard<std::mutex> lock(m_pipelineMutex);
+-	PipelineInfo_t key = {type, layerCount, ycbcrMask, blur_layers, effective_debug, colorspace_mask, output_eotf, itm_enable, raster_format, raster_state, raster_ctm_mask};
++	PipelineInfo_t key = {type, layerCount, ycbcrMask, blur_layers, effective_debug, colorspace_mask, output_eotf, itm_enable, raster_format, raster_state, raster_ctm_mask, raster_blend_mode};
+ 	auto search = m_pipelineMap.find(key);
+ 	if (search == m_pipelineMap.end())
+ 	{
+-		VkPipeline result = compilePipeline(layerCount, ycbcrMask, type, blur_layers, effective_debug, colorspace_mask, output_eotf, itm_enable, raster_format, raster_state, raster_ctm_mask);
++		VkPipeline result = compilePipeline(layerCount, ycbcrMask, type, blur_layers, effective_debug, colorspace_mask, output_eotf, itm_enable, raster_format, raster_state, raster_ctm_mask, raster_blend_mode);
+ 		m_pipelineMap[key] = result;
+ 		return result;
+ 	}
+@@ -2043,27 +2068,24 @@ void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z)
+ 	markDirty(m_target);
+ }
+ 
+-void CVulkanCmdBuffer::drawFullscreen()
++void CVulkanCmdBuffer::beginRenderPass(const VkRect2D &renderArea, VkAttachmentLoadOp loadOp, const VkClearColorValue &clearColor)
+ {
+-	// The target must have been created with a colour attachment usage.
+ 	assert(m_target != nullptr && m_target->colorAttachment());
+ 
+ 	bindDescriptors(VK_PIPELINE_BIND_POINT_GRAPHICS);
+ 
+-	const VkExtent2D extent = { m_target->width(), m_target->height() };
+-
+-	// The shader writes every pixel, so there is nothing to load.
+ 	VkRenderingAttachmentInfo colorAttachment = {
+ 		.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+ 		.imageView = m_target->attachmentView(m_targetSrgb),
+ 		.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+-		.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++		.loadOp = loadOp,
+ 		.storeOp = VK_ATTACHMENT_STORE_OP_STORE,
++		.clearValue = { .color = clearColor },
+ 	};
+ 
+ 	VkRenderingInfo renderingInfo = {
+ 		.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+-		.renderArea = { .offset = { 0, 0 }, .extent = extent },
++		.renderArea = renderArea,
+ 		.layerCount = 1,
+ 		.colorAttachmentCount = 1,
+ 		.pColorAttachments = &colorAttachment,
+@@ -2071,20 +2093,38 @@ void CVulkanCmdBuffer::drawFullscreen()
+ 
+ 	const VkViewport viewport = {
+ 		.x = 0.0f, .y = 0.0f,
+-		.width = float(extent.width), .height = float(extent.height),
++		.width = float(m_target->width()), .height = float(m_target->height()),
+ 		.minDepth = 0.0f, .maxDepth = 1.0f,
+ 	};
+-	const VkRect2D scissor = { .offset = { 0, 0 }, .extent = extent };
+ 
+ 	m_device->vk.CmdBeginRendering(m_cmdBuffer, &renderingInfo);
+ 	m_device->vk.CmdSetViewport(m_cmdBuffer, 0, 1, &viewport);
++}
++
++void CVulkanCmdBuffer::drawLayerQuad(const VkRect2D &scissor, const RasterLayerPush_t &push)
++{
+ 	m_device->vk.CmdSetScissor(m_cmdBuffer, 0, 1, &scissor);
+-	m_device->vk.CmdDraw(m_cmdBuffer, 3, 1, 0, 0);
+-	m_device->vk.CmdEndRendering(m_cmdBuffer);
++	m_device->vk.CmdPushConstants(m_cmdBuffer, m_device->pipelineLayout(),
++		VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
++		0, sizeof(RasterLayerPush_t), &push);
++	m_device->vk.CmdDraw(m_cmdBuffer, 6, 1, 0, 0);
++}
+ 
++void CVulkanCmdBuffer::endRenderPass()
++{
++	m_device->vk.CmdEndRendering(m_cmdBuffer);
+ 	markDirty(m_target, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+ }
+ 
++void CVulkanCmdBuffer::drawFullscreen()
++{
++	const VkRect2D fullRect = { .offset = { 0, 0 }, .extent = { m_target->width(), m_target->height() } };
++	beginRenderPass(fullRect, VK_ATTACHMENT_LOAD_OP_DONT_CARE, {});
++	m_device->vk.CmdSetScissor(m_cmdBuffer, 0, 1, &fullRect);
++	m_device->vk.CmdDraw(m_cmdBuffer, 3, 1, 0, 0);
++	endRenderPass();
++}
++
+ void CVulkanCmdBuffer::copyImage(gamescope::Rc<CVulkanTexture> src, gamescope::Rc<CVulkanTexture> dst)
+ {
+ 	assert(src->width() == dst->width());
+@@ -4803,6 +4843,133 @@ static std::array<uint32_t, 4> partial_overlay_rect( const struct FrameInfo_t *f
+ 	return { ux0, uy0, ux1, uy1 };
+ }
+ 
++static VkRect2D logical_rect_to_physical( int32_t lx0, int32_t ly0, int32_t lx1, int32_t ly1, uint32_t outW, uint32_t outH, uint32_t uRotation )
++{
++	if ( lx0 >= lx1 || ly0 >= ly1 )
++		return { .offset = { 0, 0 }, .extent = { 0, 0 } };
++
++	switch ( uRotation )
++	{
++		case 1u:
++			return {
++				.offset = { ly0, int32_t( outH ) - lx1 },
++				.extent = { uint32_t( ly1 - ly0 ), uint32_t( lx1 - lx0 ) },
++			};
++		case 2u:
++			return {
++				.offset = { int32_t( outW ) - lx1, int32_t( outH ) - ly1 },
++				.extent = { uint32_t( lx1 - lx0 ), uint32_t( ly1 - ly0 ) },
++			};
++		case 3u:
++			return {
++				.offset = { int32_t( outW ) - ly1, lx0 },
++				.extent = { uint32_t( ly1 - ly0 ), uint32_t( lx1 - lx0 ) },
++			};
++		default:
++			return {
++				.offset = { lx0, ly0 },
++				.extent = { uint32_t( lx1 - lx0 ), uint32_t( ly1 - ly0 ) },
++			};
++	}
++}
++
++static VkRect2D intersect_rects( const VkRect2D &a, const VkRect2D &b )
++{
++	const int32_t x0 = std::max( a.offset.x, b.offset.x );
++	const int32_t y0 = std::max( a.offset.y, b.offset.y );
++	const int32_t x1 = std::min( a.offset.x + int32_t( a.extent.width ), b.offset.x + int32_t( b.extent.width ) );
++	const int32_t y1 = std::min( a.offset.y + int32_t( a.extent.height ), b.offset.y + int32_t( b.extent.height ) );
++	if ( x0 >= x1 || y0 >= y1 )
++		return { .offset = { 0, 0 }, .extent = { 0, 0 } };
++	return { .offset = { x0, y0 }, .extent = { uint32_t( x1 - x0 ), uint32_t( y1 - y0 ) } };
++}
++
++struct LayerRasterDraw_t
++{
++	uint32_t uLayerIdx = 0;
++	VkRect2D rect = {};
++	bool bSkipBounds = false;
++	RasterBlendMode eBlendMode = RASTER_BLEND_NONE;
++	vec2_t uvBias = {};
++	vec2_t uvScale = {};
++};
++
++static LayerRasterDraw_t compute_layer_raster_draw(
++	const FrameInfo_t::Layer_t &layer,
++	uint32_t uLayerIdx,
++	uint32_t uLogicalW,
++	uint32_t uLogicalH,
++	uint32_t outW,
++	uint32_t outH,
++	uint32_t uRotation,
++	bool bClipToTexture,
++	RasterBlendMode eBlendMode )
++{
++	LayerRasterDraw_t draw;
++	draw.uLayerIdx = uLayerIdx;
++	draw.eBlendMode = eBlendMode;
++	draw.uvBias = layer.offsetPixelCenter();
++	draw.uvScale = layer.scale;
++
++	if ( !layer.tex || layer.scale.x <= 0.0f || layer.scale.y <= 0.0f || ( bClipToTexture && layer.opacity <= 0.0f ) )
++		return draw;
++
++	const float fTexW = float( layer.tex->width() );
++	const float fTexH = float( layer.tex->height() );
++	const vec2_t origin = draw.uvBias;
++
++	int32_t lx0 = 0;
++	int32_t ly0 = 0;
++	int32_t lx1 = int32_t( uLogicalW );
++	int32_t ly1 = int32_t( uLogicalH );
++
++	if ( bClipToTexture )
++	{
++		lx0 = std::max<int32_t>( 0, int32_t( ceilf( -origin.x ) ) );
++		ly0 = std::max<int32_t>( 0, int32_t( ceilf( -origin.y ) ) );
++		lx1 = std::min<int32_t>( int32_t( uLogicalW ), int32_t( ceilf( -origin.x + fTexW / layer.scale.x ) ) );
++		ly1 = std::min<int32_t>( int32_t( uLogicalH ), int32_t( ceilf( -origin.y + fTexH / layer.scale.y ) ) );
++		if ( lx0 >= lx1 || ly0 >= ly1 )
++			return draw;
++
++		const float c0x = ( float( lx0 ) + origin.x ) * layer.scale.x;
++		const float c0y = ( float( ly0 ) + origin.y ) * layer.scale.y;
++		const float c1x = ( float( lx1 - 1 ) + origin.x ) * layer.scale.x;
++		const float c1y = ( float( ly1 - 1 ) + origin.y ) * layer.scale.y;
++		const bool bInsideExact =
++			c0x >= 0.001f && c0y >= 0.001f &&
++			c1x <= fTexW - 0.001f && c1y <= fTexH - 0.001f;
++		const bool bOutsideExact =
++			( lx0 == 0 || ( float( lx0 - 1 ) + origin.x ) * layer.scale.x <= -0.001f ) &&
++			( ly0 == 0 || ( float( ly0 - 1 ) + origin.y ) * layer.scale.y <= -0.001f ) &&
++			( lx1 == int32_t( uLogicalW ) || ( float( lx1 ) + origin.x ) * layer.scale.x >= fTexW + 0.001f ) &&
++			( ly1 == int32_t( uLogicalH ) || ( float( ly1 ) + origin.y ) * layer.scale.y >= fTexH + 0.001f );
++
++		if ( bInsideExact && bOutsideExact )
++		{
++			draw.bSkipBounds = true;
++		}
++		else
++		{
++			lx0 = std::max<int32_t>( 0, lx0 - 1 );
++			ly0 = std::max<int32_t>( 0, ly0 - 1 );
++			lx1 = std::min<int32_t>( int32_t( uLogicalW ), lx1 + 1 );
++			ly1 = std::min<int32_t>( int32_t( uLogicalH ), ly1 + 1 );
++		}
++	}
++	else
++	{
++		const float c0x = origin.x * layer.scale.x;
++		const float c0y = origin.y * layer.scale.y;
++		const float c1x = ( float( uLogicalW - 1u ) + origin.x ) * layer.scale.x;
++		const float c1y = ( float( uLogicalH - 1u ) + origin.y ) * layer.scale.y;
++		draw.bSkipBounds = c0x >= 0.001f && c0y >= 0.001f && c1x <= fTexW - 0.001f && c1y <= fTexH - 0.001f;
++	}
++
++	draw.rect = logical_rect_to_physical( lx0, ly0, lx1, ly1, outW, outH, uRotation );
++	return draw;
++}
++
+ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pPipewireTexture, bool partial, gamescope::Rc<CVulkanTexture> pOutputOverride, bool increment, std::unique_ptr<CVulkanCmdBuffer> pInCommandBuffer )
+ {
+ 	EOTF outputTF = frameInfo->outputEncodingEOTF;
+@@ -4872,8 +5039,16 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
+ 		autoHdrLutEnabled ? frameInfo->lut3D[EOTF_Count] : nullptr);
+ 
+ 	gamescope::Rc<CVulkanTexture> finalCompositeImage = compositeImage;
+-	const bool bWillUseRaster =
+-		!partial &&
++	const bool bNoShaderLuts =
++		frameInfo->shaperLut[EOTF_Gamma22] == nullptr &&
++		frameInfo->lut3D[EOTF_Gamma22] == nullptr &&
++		frameInfo->shaperLut[EOTF_PQ] == nullptr &&
++		frameInfo->lut3D[EOTF_PQ] == nullptr &&
++		!autoHdrLutEnabled;
++	const bool bHwSrgbTarget = outputTF == EOTF_Gamma22 && bNoShaderLuts &&
++		compositeImage->srgbAttachmentFormat() != VK_FORMAT_UNDEFINED;
++
++	bool bCanMultipassRaster =
+ 		!frameInfo->useFSRLayer0 &&
+ 		!frameInfo->useSGSRLayer0 &&
+ 		!frameInfo->useNISLayer0 &&
+@@ -4881,7 +5056,45 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
+ 		vulkan_raster_composite_enabled() &&
+ 		compositeImage->colorAttachment() &&
+ 		!compositeImage->isYcbcr() &&
+-		g_uCompositeDebug == 0;
++		g_uCompositeDebug == 0 &&
++		bNoShaderLuts &&
++		( outputTF == EOTF_Gamma22 || outputTF == EOTF_Count );
++	int nActiveRasterLayers = 0;
++	for ( int i = 0; i < frameInfo->layers.count() && bCanMultipassRaster; i++ )
++	{
++		const FrameInfo_t::Layer_t &layer = frameInfo->layers.get( i );
++		if ( ( i > 0 || partial ) && layer.blankPlaceholder )
++			continue;
++		nActiveRasterLayers++;
++		const bool bSdrColorspace =
++			layer.colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_LINEAR ||
++			layer.colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB ||
++			layer.colorspace == GAMESCOPE_APP_TEXTURE_COLORSPACE_PASSTHRU;
++		const bool bHardwareFilterable =
++			layer.isScreenSize() ||
++			layer.filter == GamescopeUpscaleFilter::NEAREST ||
++			layer.viewConvertsToLinearAutomatically();
++		if ( layer.isYcbcr() ||
++		     layer.ctm != nullptr ||
++		     layer.filter == GamescopeUpscaleFilter::PIXEL ||
++		     !bSdrColorspace ||
++		     !bHardwareFilterable )
++			bCanMultipassRaster = false;
++	}
++	if ( bCanMultipassRaster && nActiveRasterLayers > 1 && outputTF == EOTF_Gamma22 && !bHwSrgbTarget )
++		bCanMultipassRaster = false;
++
++	const bool bWillUseRaster =
++		bCanMultipassRaster ||
++		( !partial &&
++		  !frameInfo->useFSRLayer0 &&
++		  !frameInfo->useSGSRLayer0 &&
++		  !frameInfo->useNISLayer0 &&
++		  !frameInfo->blurLayer0 &&
++		  vulkan_raster_composite_enabled() &&
++		  compositeImage->colorAttachment() &&
++		  !compositeImage->isYcbcr() &&
++		  g_uCompositeDebug == 0 );
+ 	if ( !bWillUseRaster && !compositeImage->storage() )
+ 	{
+ 		if ( g_output.tmpComputeTarget == nullptr ||
+@@ -5032,79 +5245,199 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
+ 	}
+ 	else if ( bWillUseRaster )
+ 	{
+-		// Debug markers imageStore into the target, so they stay on the compute path.
+-		// Every SDR layer shares one color chain, so running it post-blend is
+-		// equivalent (the same assumption the DPU output LUTs make) and much
+-		// cheaper than evaluating the shaper and 3D LUT per layer.
+-		bool bHoistColorMgmt = frameInfo->applyOutputColorMgmt && frameInfo->outputEncodingEOTF == EOTF_Gamma22 &&
+-			frameInfo->layers.count() > 0;
+-		if ( bHoistColorMgmt )
+-		{
+-			const GamescopeAppTextureColorspace eCS = frameInfo->layers.get( 0 ).colorspace;
+-			if ( eCS != GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB && eCS != GAMESCOPE_APP_TEXTURE_COLORSPACE_LINEAR )
+-				bHoistColorMgmt = false;
+-			for ( int i = 0; i < frameInfo->layers.count() && bHoistColorMgmt; i++ )
+-			{
+-				const FrameInfo_t::Layer_t &layer = frameInfo->layers.get( i );
+-				if ( !layer.applyColorMgmt || layer.colorspace != eCS )
+-					bHoistColorMgmt = false;
+-			}
+-		}
+-		const bool bNoLuts = frameInfo->shaperLut[EOTF_Gamma22] == nullptr &&
+-			frameInfo->lut3D[EOTF_Gamma22] == nullptr &&
+-			!autoHdrLutEnabled;
+-		const bool bHwSrgbEncode = outputTF == EOTF_Gamma22 && bNoLuts &&
+-			compositeImage->srgbAttachmentFormat() != VK_FORMAT_UNDEFINED;
+-		const VkFormat eAttachmentFormat = bHwSrgbEncode
++		const uint32_t outW = compositeImage->width();
++		const uint32_t outH = compositeImage->height();
++		const uint32_t uLogicalW = ( uOutputRotation & 1u ) ? outH : outW;
++		const uint32_t uLogicalH = ( uOutputRotation & 1u ) ? outW : outH;
++		const VkFormat eAttachmentFormat = bHwSrgbTarget
+ 			? compositeImage->srgbAttachmentFormat()
+ 			: DRMFormatToVulkan( compositeImage->drmFormat(), false );
+-		const EOTF eShaderOutputTF = bHwSrgbEncode ? EOTF_Count : outputTF;
+-		bool bFastFiltersOk = true;
+-		for ( int i = 0; i < frameInfo->layers.count() && bFastFiltersOk; i++ )
++		const EOTF eShaderOutputTF = bHwSrgbTarget ? EOTF_Count : outputTF;
++
++		if ( bCanMultipassRaster )
+ 		{
+-			const FrameInfo_t::Layer_t &layer = frameInfo->layers.get( i );
+-			if ( layer.filter == GamescopeUpscaleFilter::PIXEL ||
+-			     layer.ctm != nullptr ||
+-			     layer.colorspace != GAMESCOPE_APP_TEXTURE_COLORSPACE_LINEAR ||
+-			     ( i > 0 && layer.eAlphaBlendingMode != ALPHA_BLENDING_MODE_PREMULTIPLIED ) )
+-				bFastFiltersOk = false;
++			auto ToRasterBlendMode = []( AlphaBlendingMode_t eMode ) -> RasterBlendMode
++			{
++				switch ( eMode )
++				{
++					case ALPHA_BLENDING_MODE_COVERAGE: return RASTER_BLEND_COVERAGE;
++					case ALPHA_BLENDING_MODE_NONE: return RASTER_BLEND_NONE;
++					default: return RASTER_BLEND_PREMULTIPLIED;
++				}
++			};
++
++			VkRect2D renderArea = { .offset = { 0, 0 }, .extent = { outW, outH } };
++			bool bCropped = false;
++			if ( partial && !pOutputOverride && g_uPartialOverlayRotation )
++			{
++				const uint32_t k_uTileAlign = 32u;
++				const std::array<uint32_t, 4> overlays = partial_overlay_rect( frameInfo, k_uTileAlign );
++				std::array<uint32_t, 4> &last = g_output.partialOverlayRects[ g_output.nOutImage ];
++				const std::array<uint32_t, 4> unionRect = {
++					std::min( overlays[0], last[0] ),
++					std::min( overlays[1], last[1] ),
++					std::max( overlays[2], last[2] ),
++					std::max( overlays[3], last[3] ),
++				};
++				last = overlays;
++				renderArea = logical_rect_to_physical(
++					int32_t( unionRect[0] ), int32_t( unionRect[1] ),
++					int32_t( unionRect[2] ), int32_t( unionRect[3] ),
++					outW, outH, uOutputRotation );
++				bCropped = renderArea.offset.x > 0 || renderArea.offset.y > 0 ||
++					renderArea.extent.width < outW || renderArea.extent.height < outH;
++			}
++
++			if ( renderArea.extent.width > 0 && renderArea.extent.height > 0 )
++			{
++				std::array<LayerRasterDraw_t, k_nMaxLayers> draws;
++				uint32_t uDrawCount = 0;
++				bool bLayer0CoversOutput = false;
++
++				for ( int i = 0; i < frameInfo->layers.count(); i++ )
++				{
++					const FrameInfo_t::Layer_t &layer = frameInfo->layers.get( i );
++					if ( ( i > 0 || partial ) && layer.blankPlaceholder )
++						continue;
++
++					const bool bIsBase = !partial && i == 0;
++					RasterBlendMode eBlend = bIsBase
++						? RASTER_BLEND_NONE
++						: ToRasterBlendMode( layer.eAlphaBlendingMode );
++					if ( partial && uDrawCount == 0 && eBlend == RASTER_BLEND_PREMULTIPLIED )
++						eBlend = RASTER_BLEND_NONE;
++
++					const bool bClipToTex = bIsBase || ( !layer.blackBorder && layer.eAlphaBlendingMode != ALPHA_BLENDING_MODE_NONE );
++					LayerRasterDraw_t draw = compute_layer_raster_draw(
++						layer, uint32_t( i ), uLogicalW, uLogicalH, outW, outH, uOutputRotation, bClipToTex, eBlend );
++
++					if ( bIsBase &&
++					     draw.bSkipBounds &&
++					     draw.rect.offset.x == 0 &&
++					     draw.rect.offset.y == 0 &&
++					     draw.rect.extent.width == outW &&
++					     draw.rect.extent.height == outH )
++					{
++						bLayer0CoversOutput = true;
++					}
++
++					draw.rect = intersect_rects( draw.rect, renderArea );
++					if ( draw.rect.extent.width > 0 && draw.rect.extent.height > 0 )
++						draws[ uDrawCount++ ] = draw;
++				}
++
++				float flClearAlpha = 0.0f;
++				if ( !partial && frameInfo->layers.count() > 0 && frameInfo->layers.get( 0 ).blackBorder )
++					flClearAlpha = frameInfo->layers.get( 0 ).opacity;
++				const VkClearColorValue clearColor = { .float32 = { 0.0f, 0.0f, 0.0f, flClearAlpha } };
++				const VkAttachmentLoadOp loadOp = ( !partial && bLayer0CoversOutput )
++					? VK_ATTACHMENT_LOAD_OP_DONT_CARE
++					: VK_ATTACHMENT_LOAD_OP_CLEAR;
++
++				const BlitPushData_t constants( frameInfo, uOutputRotation, 0u, 0u, outW, outH, 0u );
++				bind_all_layers( cmdBuffer.get(), frameInfo );
++				cmdBuffer->bindTarget( compositeImage, bCropped, bHwSrgbTarget );
++				cmdBuffer->uploadConstants<BlitPushData_t>( constants );
++				cmdBuffer->beginRenderPass( renderArea, loadOp, clearColor );
++
++				VkPipeline lastPipeline = VK_NULL_HANDLE;
++				for ( uint32_t d = 0; d < uDrawCount; d++ )
++				{
++					const LayerRasterDraw_t &draw = draws[ d ];
++					const uint32_t uLayerCS = uint32_t( frameInfo->layers.get( draw.uLayerIdx ).colorspace );
++					VkPipeline pipe = g_device.pipeline(
++						SHADER_TYPE_LAYER_FS,
++						draw.uLayerIdx,
++						0u,
++						0u,
++						uLayerCS,
++						eShaderOutputTF,
++						false,
++						eAttachmentFormat,
++						draw.bSkipBounds ? 1u : 0u,
++						0u,
++						draw.eBlendMode );
++					if ( pipe != lastPipeline )
++					{
++						cmdBuffer->bindGraphicsPipeline( pipe );
++						lastPipeline = pipe;
++					}
++					const RasterLayerPush_t push = {
++						.quadPos = { float( draw.rect.offset.x ), float( draw.rect.offset.y ) },
++						.quadSize = { float( draw.rect.extent.width ), float( draw.rect.extent.height ) },
++						.uvBias = { draw.uvBias.x, draw.uvBias.y },
++						.uvScale = { draw.uvScale.x, draw.uvScale.y },
++					};
++					cmdBuffer->drawLayerQuad( draw.rect, push );
++				}
++
++				cmdBuffer->endRenderPass();
++			}
+ 		}
+-		const bool bCanUseFastFs = ( outputTF == EOTF_Gamma22 || outputTF == EOTF_Count ) &&
+-			frameInfo->ycbcrMask() == 0 &&
+-			bFastFiltersOk &&
+-			( bNoLuts || bHoistColorMgmt );
+-		const ShaderType fsType = bCanUseFastFs ? SHADER_TYPE_BLIT_FAST_FS : SHADER_TYPE_BLIT_FS;
+-		cmdBuffer->setLut3DLinear( bCanUseFastFs && !bNoLuts );
+-		uint32_t uClipMask = 0;
+-		uint32_t uCtmMask = 0;
+-		const uint32_t uLogicalW = ( uOutputRotation & 1u ) ? compositeImage->height() : compositeImage->width();
+-		const uint32_t uLogicalH = ( uOutputRotation & 1u ) ? compositeImage->width() : compositeImage->height();
+-		for ( int i = 0; i < frameInfo->layers.count() && i < 8; i++ )
++		else
+ 		{
+-			const FrameInfo_t::Layer_t &layer = frameInfo->layers.get( i );
+-			if ( layer.ctm != nullptr )
+-				uCtmMask |= 1u << i;
+-			const vec2_t origin = layer.offsetPixelCenter();
+-			const float x0 = origin.x * layer.scale.x;
+-			const float y0 = origin.y * layer.scale.y;
+-			const float x1 = ( float( uLogicalW - 1u ) + origin.x ) * layer.scale.x;
+-			const float y1 = ( float( uLogicalH - 1u ) + origin.y ) * layer.scale.y;
+-			if ( x0 >= 0.0f && y0 >= 0.0f && x1 < float( layer.tex->width() ) && y1 < float( layer.tex->height() ) )
+-				uClipMask |= (1u << (16u + i));
++			// Fallback fullscreen uber-shader raster path for active shader LUTs, YCbCr, CTMs or PIXEL filter.
++			bool bHoistColorMgmt = frameInfo->applyOutputColorMgmt && frameInfo->outputEncodingEOTF == EOTF_Gamma22 &&
++				frameInfo->layers.count() > 0;
++			if ( bHoistColorMgmt )
++			{
++				const GamescopeAppTextureColorspace eCS = frameInfo->layers.get( 0 ).colorspace;
++				if ( eCS != GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB && eCS != GAMESCOPE_APP_TEXTURE_COLORSPACE_LINEAR )
++					bHoistColorMgmt = false;
++				for ( int i = 0; i < frameInfo->layers.count() && bHoistColorMgmt; i++ )
++				{
++					const FrameInfo_t::Layer_t &layer = frameInfo->layers.get( i );
++					if ( !layer.applyColorMgmt || layer.colorspace != eCS )
++						bHoistColorMgmt = false;
++				}
++			}
++			const bool bNoGamma22Luts = frameInfo->shaperLut[EOTF_Gamma22] == nullptr &&
++				frameInfo->lut3D[EOTF_Gamma22] == nullptr &&
++				!autoHdrLutEnabled;
++			bool bFastFiltersOk = true;
++			for ( int i = 0; i < frameInfo->layers.count() && bFastFiltersOk; i++ )
++			{
++				const FrameInfo_t::Layer_t &layer = frameInfo->layers.get( i );
++				if ( layer.filter == GamescopeUpscaleFilter::PIXEL ||
++				     layer.ctm != nullptr ||
++				     layer.colorspace != GAMESCOPE_APP_TEXTURE_COLORSPACE_LINEAR ||
++				     ( i > 0 && layer.eAlphaBlendingMode != ALPHA_BLENDING_MODE_PREMULTIPLIED ) )
++					bFastFiltersOk = false;
++			}
++			const bool bCanUseFastFs = ( outputTF == EOTF_Gamma22 || outputTF == EOTF_Count ) &&
++				frameInfo->ycbcrMask() == 0 &&
++				bFastFiltersOk &&
++				( bNoGamma22Luts || bHoistColorMgmt );
++			const ShaderType fsType = bCanUseFastFs ? SHADER_TYPE_BLIT_FAST_FS : SHADER_TYPE_BLIT_FS;
++			cmdBuffer->setLut3DLinear( bCanUseFastFs && !bNoGamma22Luts );
++			uint32_t uClipMask = 0;
++			uint32_t uCtmMask = 0;
++			for ( int i = 0; i < frameInfo->layers.count() && i < 8; i++ )
++			{
++				const FrameInfo_t::Layer_t &layer = frameInfo->layers.get( i );
++				if ( layer.ctm != nullptr )
++					uCtmMask |= 1u << i;
++				const vec2_t origin = layer.offsetPixelCenter();
++				const float x0 = origin.x * layer.scale.x;
++				const float y0 = origin.y * layer.scale.y;
++				const float x1 = ( float( uLogicalW - 1u ) + origin.x ) * layer.scale.x;
++				const float y1 = ( float( uLogicalH - 1u ) + origin.y ) * layer.scale.y;
++				if ( x0 >= 0.0f && y0 >= 0.0f && x1 < float( layer.tex->width() ) && y1 < float( layer.tex->height() ) )
++					uClipMask |= (1u << (16u + i));
++			}
++			const uint32_t uHoistFlag = bCanUseFastFs
++				? ( !bNoGamma22Luts ? 1u : 0u )
++				: ( bHoistColorMgmt ? 1u : 0u );
++			const BlitPushData_t constants( frameInfo, uOutputRotation, 0u, 0u, outW, outH, uHoistFlag | uClipMask );
++			const bool bSpecialize = frameInfo->layers.count() <= 3;
++			cmdBuffer->bindGraphicsPipeline( g_device.pipeline(fsType, frameInfo->layers.count(), frameInfo->ycbcrMask(), 0u, frameInfo->colorspaceMask(), eShaderOutputTF, false, eAttachmentFormat,
++				bSpecialize ? ( bCanUseFastFs ? ( uClipMask >> 16u ) : constants.u_shaderFilter ) : 0, bSpecialize ? uCtmMask : UINT32_MAX ));
++			bind_all_layers(cmdBuffer.get(), frameInfo);
++			cmdBuffer->bindTarget(compositeImage, false, bHwSrgbTarget);
++			cmdBuffer->uploadConstants<BlitPushData_t>(constants);
++
++			cmdBuffer->drawFullscreen();
+ 		}
+-		const uint32_t uHoistFlag = bCanUseFastFs
+-			? ( !bNoLuts ? 1u : 0u )
+-			: ( bHoistColorMgmt ? 1u : 0u );
+-		const BlitPushData_t constants( frameInfo, uOutputRotation, 0u, 0u, compositeImage->width(), compositeImage->height(), uHoistFlag | uClipMask );
+-		// Bound variants to common one/two/three-layer stacks; larger stacks stay generic.
+-		const bool bSpecialize = frameInfo->layers.count() <= 3;
+-		cmdBuffer->bindGraphicsPipeline( g_device.pipeline(fsType, frameInfo->layers.count(), frameInfo->ycbcrMask(), 0u, frameInfo->colorspaceMask(), eShaderOutputTF, false, eAttachmentFormat,
+-			bSpecialize ? ( bCanUseFastFs ? ( uClipMask >> 16u ) : constants.u_shaderFilter ) : 0, bSpecialize ? uCtmMask : UINT32_MAX ));
+-		bind_all_layers(cmdBuffer.get(), frameInfo);
+-		cmdBuffer->bindTarget(compositeImage, false, bHwSrgbEncode);
+-		cmdBuffer->uploadConstants<BlitPushData_t>(constants);
+-
+-		cmdBuffer->drawFullscreen();
+ 	}
+ 	else
+ 	{
+diff --git a/src/rendervulkan.hpp b/src/rendervulkan.hpp
+index 481f872..6c9425d 100644
+--- a/src/rendervulkan.hpp
++++ b/src/rendervulkan.hpp
+@@ -664,10 +664,25 @@ enum ShaderType {
+ 	SHADER_TYPE_FULLSCREEN_VS,
+ 	SHADER_TYPE_BLIT_FS,
+ 	SHADER_TYPE_BLIT_FAST_FS,
++	SHADER_TYPE_LAYER_VS,
++	SHADER_TYPE_LAYER_FS,
+ 
+ 	SHADER_TYPE_COUNT
+ };
+ 
++enum RasterBlendMode : uint32_t {
++	RASTER_BLEND_NONE = 0,
++	RASTER_BLEND_PREMULTIPLIED = 1,
++	RASTER_BLEND_COVERAGE = 2,
++};
++
++struct RasterLayerPush_t {
++	float quadPos[2];
++	float quadSize[2];
++	float uvBias[2];
++	float uvScale[2];
++};
++
+ extern VulkanOutput_t g_output;
+ 
+ struct SamplerState
+@@ -719,6 +734,7 @@ struct PipelineInfo_t
+ 	// Generic FS: packed filters. Fast FS: mask of layers covering the output.
+ 	uint32_t rasterState = 0;
+ 	uint32_t rasterCtmMask = UINT32_MAX;
++	uint32_t rasterBlendMode = RASTER_BLEND_NONE;
+ 
+ 	bool operator==(const PipelineInfo_t& o) const {
+ 		return
+@@ -732,7 +748,8 @@ struct PipelineInfo_t
+ 		itmEnable == o.itmEnable &&
+ 		rasterFormat == o.rasterFormat &&
+ 		rasterState == o.rasterState &&
+-		rasterCtmMask == o.rasterCtmMask;
++		rasterCtmMask == o.rasterCtmMask &&
++		rasterBlendMode == o.rasterBlendMode;
+ 	}
+ };
+ 
+@@ -759,6 +776,7 @@ namespace std
+ 			hash = hash_combine(hash, uint32_t(k.rasterFormat));
+ 			hash = hash_combine(hash, k.rasterState);
+ 			hash = hash_combine(hash, k.rasterCtmMask);
++			hash = hash_combine(hash, k.rasterBlendMode);
+ 			return hash;
+ 		}
+ 	};
+@@ -893,7 +911,7 @@ public:
+ 	bool BInit(VkInstance instance, VkSurfaceKHR surface);
+ 
+ 	VkSampler sampler(SamplerState key);
+-	VkPipeline pipeline(ShaderType type, uint32_t layerCount = 1, uint32_t ycbcrMask = 0, uint32_t blur_layers = 0, uint32_t colorspace_mask = 0, uint32_t output_eotf = EOTF_Gamma22, bool itm_enable = false, VkFormat raster_format = VK_FORMAT_UNDEFINED, uint32_t raster_state = 0, uint32_t raster_ctm_mask = UINT32_MAX);
++	VkPipeline pipeline(ShaderType type, uint32_t layerCount = 1, uint32_t ycbcrMask = 0, uint32_t blur_layers = 0, uint32_t colorspace_mask = 0, uint32_t output_eotf = EOTF_Gamma22, bool itm_enable = false, VkFormat raster_format = VK_FORMAT_UNDEFINED, uint32_t raster_state = 0, uint32_t raster_ctm_mask = UINT32_MAX, uint32_t raster_blend_mode = RASTER_BLEND_NONE);
+ 	int32_t findMemoryType( VkMemoryPropertyFlags properties, uint32_t requiredTypeBits );
+ 	std::unique_ptr<CVulkanCmdBuffer> commandBuffer();
+ 	uint64_t submit( std::unique_ptr<CVulkanCmdBuffer> cmdBuf);
+@@ -964,7 +982,7 @@ protected:
+ 	bool createPools();
+ 	bool createShaders();
+ 	bool createScratchResources();
+-	VkPipeline compilePipeline(uint32_t layerCount, uint32_t ycbcrMask, ShaderType type, uint32_t blur_layer_count, uint32_t composite_debug, uint32_t colorspace_mask, uint32_t output_eotf, bool itm_enable, VkFormat raster_format = VK_FORMAT_UNDEFINED, uint32_t raster_state = 0, uint32_t raster_ctm_mask = UINT32_MAX);
++	VkPipeline compilePipeline(uint32_t layerCount, uint32_t ycbcrMask, ShaderType type, uint32_t blur_layer_count, uint32_t composite_debug, uint32_t colorspace_mask, uint32_t output_eotf, bool itm_enable, VkFormat raster_format = VK_FORMAT_UNDEFINED, uint32_t raster_state = 0, uint32_t raster_ctm_mask = UINT32_MAX, uint32_t raster_blend_mode = RASTER_BLEND_NONE);
+ 	void compileAllPipelines(std::stop_token st);
+ 
+ 	VkDevice m_device = nullptr;
+@@ -1077,6 +1095,9 @@ public:
+ 	void dispatch(uint32_t x, uint32_t y = 1, uint32_t z = 1);
+ 	// Draws a fullscreen triangle into the bound target with dynamic rendering.
+ 	void drawFullscreen();
++	void beginRenderPass(const VkRect2D &renderArea, VkAttachmentLoadOp loadOp, const VkClearColorValue &clearColor);
++	void drawLayerQuad(const VkRect2D &scissor, const RasterLayerPush_t &push);
++	void endRenderPass();
+ 	void copyImage(gamescope::Rc<CVulkanTexture> src, gamescope::Rc<CVulkanTexture> dst);
+ 	void copyImageRegions(gamescope::Rc<CVulkanTexture> src, gamescope::Rc<CVulkanTexture> dst, std::span<const VkImageCopy> regions);
+ 	void copyBufferToImage(VkBuffer buffer, VkDeviceSize offset, uint32_t stride, gamescope::Rc<CVulkanTexture> dst);
+diff --git a/src/shaders/fs_composite_layer.frag b/src/shaders/fs_composite_layer.frag
+new file mode 100644
+index 0000000..7583122
+--- /dev/null
++++ b/src/shaders/fs_composite_layer.frag
+@@ -0,0 +1,72 @@
++#version 450
++
++#extension GL_GOOGLE_include_directive : require
++#extension GL_EXT_scalar_block_layout : require
++
++#include "descriptor_set_constants.h"
++
++precision highp float;
++precision highp int;
++
++layout(constant_id = 0) const int  c_layerIdx    = 0;
++layout(constant_id = 4) const uint c_colorspace  = 0;
++layout(constant_id = 5) const uint c_output_eotf = 2;
++layout(constant_id = 8) const uint c_skipBounds  = 0;
++layout(constant_id = 10) const uint c_blendMode  = 0;
++
++layout(location = 0) in highp vec2 v_layerUv;
++layout(location = 0) out mediump vec4 outColor;
++
++#include "blit_push_data.h"
++
++layout(binding = 3) uniform mediump sampler2D s_samplers[VKR_SAMPLER_SLOTS];
++
++// Degree-3 Chebyshev fit for u^0.4 in ((s + 0.055) / 1.055)^2.4 = u^2 * u^0.4.
++// Exact 0-LSB 8-bit sRGB roundtrip in both FP16 and FP32 without EFU pow().
++mediump vec3 srgbToLinearFast(mediump vec3 s) {
++    s = clamp(s, vec3(0.0), vec3(1.0));
++    bvec3 isLo = lessThanEqual(s, vec3(0.04045));
++    mediump vec3 loPart = s * (1.0 / 12.92);
++    mediump vec3 u = s * (1.0 / 1.055) + (0.055 / 1.055);
++    mediump vec3 p = vec3(0.26921929) + u * (vec3(1.47337898) + u * (vec3(-1.21795196) + u * vec3(0.47738018)));
++    mediump vec3 hiPart = (u * u) * p;
++    return mix(hiPart, loPart, isLo);
++}
++
++mediump vec3 linearToSrgbFast(mediump vec3 color) {
++    color = max(color, vec3(0.0));
++    bvec3 isLo = lessThanEqual(color, vec3(0.0031308));
++    mediump vec3 loPart = color * 12.92;
++    mediump vec3 hiPart = pow(color, vec3(5.0 / 12.0)) * 1.055 - 0.055;
++    return mix(hiPart, loPart, isLo);
++}
++
++void main() {
++    if (c_skipBounds == 0u) {
++        vec2 texSize = vec2(textureSize(s_samplers[c_layerIdx], 0));
++        if (v_layerUv.x < 0.0 || v_layerUv.y < 0.0 || v_layerUv.x >= texSize.x || v_layerUv.y >= texSize.y) {
++            mediump float border = (u_borderMask & (1u << uint(c_layerIdx))) != 0u ? 1.0 : 0.0;
++            mediump float op = u_opacity[c_layerIdx];
++            outColor = vec4(0.0, 0.0, 0.0, border * op);
++            return;
++        }
++    }
++
++    mediump vec4 color = textureLod(s_samplers[c_layerIdx], v_layerUv, 0.0);
++    if (c_colorspace == 1u) {
++        color.rgb = srgbToLinearFast(color.rgb);
++    }
++
++    mediump float op = u_opacity[c_layerIdx];
++    if (c_blendMode == 2u) {
++        color.a *= op;
++    } else {
++        color *= op;
++    }
++
++    if (c_output_eotf == 0u) {
++        color.rgb = linearToSrgbFast(color.rgb);
++    }
++
++    outColor = color;
++}
+diff --git a/src/shaders/vs_composite_layer.vert b/src/shaders/vs_composite_layer.vert
+new file mode 100644
+index 0000000..65498bf
+--- /dev/null
++++ b/src/shaders/vs_composite_layer.vert
+@@ -0,0 +1,44 @@
++#version 450
++
++#extension GL_GOOGLE_include_directive : require
++#extension GL_EXT_scalar_block_layout : require
++
++#include "descriptor_set_constants.h"
++#include "blit_push_data.h"
++
++layout(push_constant, scalar) uniform layer_push_t {
++    vec2 pc_quadPos;
++    vec2 pc_quadSize;
++    vec2 pc_uvBias;
++    vec2 pc_uvScale;
++};
++
++layout(location = 0) out highp vec2 v_layerUv;
++
++// Positioned quad in physical scanout space so tile binning culls all
++// non-overlapping GMEM tiles and hardware interpolates rotated layer UVs.
++void main()
++{
++    const vec2 corners[6] = vec2[6](
++        vec2(0.0, 0.0),
++        vec2(1.0, 0.0),
++        vec2(0.0, 1.0),
++        vec2(0.0, 1.0),
++        vec2(1.0, 0.0),
++        vec2(1.0, 1.0)
++    );
++
++    vec2 physPos = pc_quadPos + corners[gl_VertexIndex] * pc_quadSize;
++    vec2 outSize = vec2(u_outputSize);
++    gl_Position = vec4((physPos / outSize) * 2.0 - 1.0, 0.0, 1.0);
++
++    vec2 pix = physPos - vec2(0.5);
++    vec2 logicalUv;
++    switch (u_rotation) {
++        case 1u: logicalUv = vec2(float(u_outputSize.y - 1u) - pix.y, pix.x); break;
++        case 2u: logicalUv = vec2(float(u_outputSize.x - 1u) - pix.x, float(u_outputSize.y - 1u) - pix.y); break;
++        case 3u: logicalUv = vec2(pix.y, float(u_outputSize.x - 1u) - pix.x); break;
++        default: logicalUv = pix; break;
++    }
++    v_layerUv = (logicalUv + pc_uvBias) * pc_uvScale;
++}
+-- 
+2.56.1.windows.1
+

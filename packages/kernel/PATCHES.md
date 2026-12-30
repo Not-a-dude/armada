@@ -161,7 +161,7 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
 - `patches/0104-drm-panel-Add-Retroid-Pocket-6-panel.patch`
   source: https://github.com/ROCKNIX/distribution/blob/bcf3b5bc574990b96543484575b06f912153a715/projects/ROCKNIX/devices/SM8550/patches/linux/0104-drm-panel-Add-Retroid-Pocket-6-panel.patch
   upstream: unknown
-  notes: Ported to the managed DRM panel allocator and drm_of_get_panel_orientation().
+  notes: Ported to the managed DRM panel allocator and drm_of_get_panel_orientation(). Armada drops get_brightness, since a brightness read sent while the panel powers up makes its init fail, and returns 0 from disable, since an error there makes drm_panel_enable() skip the next enable.
 - `patches/0104a-drm-panel-visionox-vtdr6130-add-sm8250.patch`
   source: https://github.com/armada-os/armada/issues/327
   upstream: unknown
@@ -281,6 +281,9 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   source: armada
   upstream: local
   notes: Fixes a NULL dereference in `uhid_char_read()` on arm64 that orphans InputPlumber's virtual controller and stalls Steam's controller thread until reboot. Mainline carries the same lockless read; this is a candidate for upstream submission.
+- `patches/1009-HID-steam-support-the-InputPlumber-steam-deck.patch`
+  source: armada
+  upstream: local
 - `patches/0071-HACK-fix-usb-boot-hang.patch`
   source: https://github.com/ROCKNIX/distribution/blob/bcf3b5bc574990b96543484575b06f912153a715/projects/ROCKNIX/devices/SM8550/patches/linux/0071-HACK-fix-usb-boot-hang.patch
   upstream: unknown
@@ -524,6 +527,13 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   source: armada
   upstream: local
 - `patches/1092-media-iris-hold-gen1-capture-buffers-that-are-too-small.patch`
+  source: armada
+  upstream: local
+- `patches/1061-media-iris-don-t-wait-for-the-interrupt-thread-with-the-core-lock-held.patch`
+  source: https://lore.kernel.org/r/20261218-iris-gen1-fixes-v2-6-5eaaf1d8b652@oss.qualcomm.com
+  upstream: https://lore.kernel.org/r/20261218-iris-gen1-fixes-v2-6-5eaaf1d8b652@oss.qualcomm.com
+  notes: Rebased onto the carried iris patches; context only.
+- `patches/1094-media-iris-always-stop-failed-firmware-before-loading-it-again.patch`
   source: armada
   upstream: local
 - `patches/0500-ROCKNIX-set-boot-fanspeed.patch`
@@ -1310,6 +1320,20 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   source: armada
   upstream: local
 
+- `patches/1188-dt-bindings-media-qcom-sm8550-iris-document-eliza.patch`
+  source: https://lore.kernel.org/r/20261117-add_iris_for_eliza-v3-1-02a55a9272ef@oss.qualcomm.com
+  upstream: https://lore.kernel.org/r/20261117-add_iris_for_eliza-v3-1-02a55a9272ef@oss.qualcomm.com
+
+- `patches/1189-media-iris-add-support-for-eliza.patch`
+  source: https://lore.kernel.org/r/20261117-add_iris_for_eliza-v3-2-02a55a9272ef@oss.qualcomm.com
+  upstream: https://lore.kernel.org/r/20261117-add_iris_for_eliza-v3-2-02a55a9272ef@oss.qualcomm.com
+  notes: Sets slice_caps, wd_intr_mask and icc_ib_multiplier in the Eliza platform data to the values of the other VPU3x platforms; as posted they are unset, so an encode with more than one slice per frame dereferences NULL, a firmware watchdog interrupt is never reported and the peak bandwidth vote is zero.
+
+- `patches/1191-arm64-dts-qcom-eliza-add-iris-video-codec-node.patch`
+  source: https://lore.kernel.org/r/20261117-add_iris_for_eliza-v3-3-02a55a9272ef@oss.qualcomm.com
+  upstream: https://lore.kernel.org/r/20261117-add_iris_for_eliza-v3-3-02a55a9272ef@oss.qualcomm.com
+  notes: Uses one iommus property, as sm8650.dtsi does, in place of the non-pixel and pixel subnodes and their #address-cells, #size-cells and dma-ranges, because the subnodes need the context bank series (https://lore.kernel.org/r/20261120-vpu_iommu_iova_handling-v7-0-25a771235a7f@oss.qualcomm.com), which is not merged. Lists each required-opps pair in the order of the power domains, MX then CX; as posted the pairs are reversed, which leaves CX at svs_l1 where the top clock needs turbo.
+
 - `patches/0515a-input-rsinput-accept-large-uart-batches.patch`
   source: armada
   upstream: local
@@ -1332,7 +1356,8 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
 - `patches/1305-drm-panel-vtdr6130-allow-calibrating-the-odin3portal-frame-length.patch`
   source: https://github.com/ROCKNIX/distribution/blob/abfdcfb57ff42180a50fca60a2a150641608d57e/projects/ROCKNIX/devices/SM8550/patches/linux/0508-ROCKNIX-rp6-panel-frame-length-calibration.patch
   upstream: local
-  notes: Armada reimplements the RP6 interface for the Odin 3 Portal, whose init sequence reaches B1 through offset writes.
+  notes: Armada reimplements the RP6 interface for the Odin 3 Portal, whose init sequence reaches B1 through offset writes. Its init-done flag also keeps brightness writes and the disable sequence away from a panel that is not up, where they time out.
+
 - `patches/1308-drm-panel-vtdr6130-add-odin2portal.patch`
   source: https://github.com/Eterst/armada/blob/4cb4a03b19f630e4f39ca666f153a1d0aeb0760b/packages/kernel/patches/1308-drm-panel-vtdr6130-add-odin2portal.patch
   upstream: local
@@ -1393,10 +1418,15 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   upstream: local
   notes: Adds the SC7180 CDSP PAS match, remoteproc, GLINK and non-secure FastRPC context banks used by SM7125. The hardware resources and firmware protocol are taken from the matching Atoll downstream description; only mainline drivers are used.
 
+- `patches/1329-fastrpc-limit-sm7125-cdsp-iova-window.patch`
+  source: armada
+  upstream: local
+  notes: Caps SM7125 CDSP context-bank IOVAs to the firmware's 0x80000000-0xf7ffffff window and enables FastRPC poll mode in sm7125_soc_data for Hexagon 692 user-PD shells.
+
 - `patches/1331-fastrpc-fallback-to-legacy-static-memory-mapping.patch`
   source: armada
   upstream: local
-  notes: For firmware rejecting MEM_MAP, use the older MMAP protocol only for static mappings without offsets or attributes, and pair it with the matching unmap operation.
+  notes: Falls back to 64-bit INIT_MMAP / INIT_MUNMAP for static zero-offset DMA-buffer mappings (FASTRPC_MAP_STATIC and ADSP_MMAP_DMA_BUFFER) when firmware rejects INIT_MEM_MAP, and routes fd-backed static FASTRPC_IOCTL_MMAP / MUNMAP requests from libcdsprpc.so through the same path.
 
 - `patches/1332-usb-typec-tcpm-add-xiaomi-mipps-uvdm-support.patch`
   source: armada
@@ -1426,7 +1456,7 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
 - `patches/1336-drm-msm-gpu-devfreq-proportional-governor-and-early-deadline.patch`
   source: armada
   upstream: local
-  notes: Adds msm_ondemand GPU devfreq governor with cycle-weighted effective frequency, asymmetric EMA utilization, +2 OPP step cap, idle decay, and early vblank fence deadline miss detection.
+  notes: Adds the msm_ondemand GPU devfreq governor with cycle-weighted effective frequency, asymmetric EMA utilization (5/8 up, 1/4 down) around a 70% target with a 60%..78% deadband and 92% burst step-up, 4 ms micro-window sample accumulation, 20 ms inter-frame idle clamping, and a 10 ms non-compounding early-vblank deadline boost anchored to gov_freq and gated on active GPU submissions.
 
 - `patches/1338-power-supply-qcom-qg-fix-charging-soc-sleep-and-reboot.patch`
   source: armada
@@ -1442,3 +1472,13 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   source: armada
   upstream: local
   notes: Ports the downstream Xiaomi SM6250 PM6150 qpnp-qg fuel gauge with an in-kernel FIFO coulomb/OCV/cutoff loop and removes DEBUG log spam from smb1398-charger.c.
+
+- `patches/1341-drm-msm-dpu-rotator-fixes-and-sm7125.patch`
+  source: armada
+  upstream: local
+  notes: Fixes offline SDE rotator non-virtual plane assignment, scanout fence racing, async-flip scratch slot hazards, UBWC writeback bank swizzling, source cropping, real-time kthread OPP scaling, and adds SM7125 Atoll support.
+
+- `patches/1342-arm64-dts-qcom-sc7180-add-sm7125-adsp-fastrpc.patch`
+  source: armada
+  upstream: local
+  notes: Marks the SC7180 ADSP FastRPC node non-secure so /dev/fastrpc-adsp is exposed for userspace SSC sensor daemons and marks compute-cb@3..5 cache-coherent to match apps_smmu and Atoll downstream.

@@ -1,0 +1,9 @@
+[Unit]
+Description=Armada in-game touch controller overlay
+PartOf=gamescope-session-plus@steam.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/libexec/armada/armada-touchd
+Restart=on-failure
+RestartSec=1

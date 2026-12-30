@@ -28,3 +28,19 @@ machines:
     DSP_LIBRARY_PATH: sm8650/ayaneo/ps2/dsp
   KONKR Pocket FIT:
     DSP_LIBRARY_PATH: sm8650/ayaneo/ps2/dsp
+  Xiaomi Redmi Note 9 Pro (Global, Huaxing):
+    DSP_LIBRARY_PATH: sm7125/Xiaomi/miatoll/dsp
+    CDSP_ARCH: v66
+    ADSP_ARCH: v66
+  Xiaomi Redmi Note 9 Pro (Global, Tianma):
+    DSP_LIBRARY_PATH: sm7125/Xiaomi/miatoll/dsp
+    CDSP_ARCH: v66
+    ADSP_ARCH: v66
+  Xiaomi Redmi Note 9S (Huaxing):
+    DSP_LIBRARY_PATH: sm7125/Xiaomi/miatoll/dsp
+    CDSP_ARCH: v66
+    ADSP_ARCH: v66
+  Xiaomi Redmi Note 9S (Tianma):
+    DSP_LIBRARY_PATH: sm7125/Xiaomi/miatoll/dsp
+    CDSP_ARCH: v66
+    ADSP_ARCH: v66

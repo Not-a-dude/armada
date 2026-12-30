@@ -1,4 +1,4 @@
-From: Armada <noreply@armada>
+From: Not-a-dude <honkhonkovic842@gmail.com>
 Subject: [PATCH] shaders: share tetrahedral LUT fetches across simplex branches
 
 Select the same tetrahedron, offsets and weights as before, then issue the

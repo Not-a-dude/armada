@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Offline SDE rotator R3 for Qualcomm SM7125 (Atoll).
+ */
+
+&mdss {
+	/* ROT_SSPP and ROT_WB share dpu_kms->base.vm via NRT TBU SID 0x0c1c. */
+	iommus = <&apps_smmu 0x800 0x2>,
+		 <&apps_smmu 0x0c1c 0x0>;
+
+	sde_rotator: rotator@aea8000 {
+		compatible = "qcom,sm7125-sde-rotator";
+		reg = <0 0x0aea8000 0 0x4000>,
+		      <0 0x0aeb8000 0 0x3000>,
+		      <0 0x0ae8f000 0 0x2c>;
+		reg-names = "rot", "vbif", "sid";
+
+		interrupt-parent = <&mdss>;
+		interrupts = <2>;
+
+		clocks = <&gcc GCC_DISP_HF_AXI_CLK>,
+			 <&dispcc DISP_CC_MDSS_AHB_CLK>,
+			 <&dispcc DISP_CC_MDSS_ROT_CLK>;
+		clock-names = "bus", "iface", "rot";
+
+		interconnects = <&mmss_noc MASTER_ROTATOR 0 &mc_virt SLAVE_EBI1 0>;
+		interconnect-names = "mem";
+
+		operating-points-v2 = <&rot_opp_table>;
+		power-domains = <&rpmhpd SC7180_CX>;
+
+		rot_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-200000000 {
+				opp-hz = /bits/ 64 <200000000>;
+				required-opps = <&rpmhpd_opp_low_svs>;
+			};
+
+			opp-300000000 {
+				opp-hz = /bits/ 64 <300000000>;
+				required-opps = <&rpmhpd_opp_svs>;
+			};
+
+			opp-345000000 {
+				opp-hz = /bits/ 64 <345000000>;
+				required-opps = <&rpmhpd_opp_svs_l1>;
+			};
+
+			opp-460000000 {
+				opp-hz = /bits/ 64 <460000000>;
+				required-opps = <&rpmhpd_opp_nom>;
+			};
+		};
+	};
+};
