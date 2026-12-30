@@ -1482,3 +1482,8 @@ no equivalent submission was found, or a permanent URL to the upstream submissio
   source: armada
   upstream: local
   notes: Marks the SC7180 ADSP FastRPC node non-secure so /dev/fastrpc-adsp is exposed for userspace SSC sensor daemons and marks compute-cb@3..5 cache-coherent to match apps_smmu and Atoll downstream.
+
+- `patches/1343-fastrpc-sm7125-init-create-imem-diag.patch`
+  source: armada
+  upstream: local
+  notes: Raises the minimum FastRPC INIT_CREATE init_mem allocation to 3 MiB to match Atoll downstream and logs session SID, shell parameters, and imem DMA address on INIT_CREATE failure.

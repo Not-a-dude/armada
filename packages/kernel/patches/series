@@ -410,3 +410,4 @@
 1340-media-qcom-venus-use-full-NV12-size-for-compressed-buffers.patch
 1341-drm-msm-dpu-rotator-fixes-and-sm7125.patch
 1342-arm64-dts-qcom-sc7180-add-sm7125-adsp-fastrpc.patch
+1343-fastrpc-sm7125-init-create-imem-diag.patch

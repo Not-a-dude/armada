@@ -1,0 +1,36 @@
+From: Not-a-dude <honkhonkovic842@gmail.com>
+Date: Wed, 30 Dec 2026 22:08:00 +0700
+Subject: [PATCH] misc: fastrpc: log INIT_CREATE failure context and match 3 MiB imem floor
+
+Downstream Atoll (android_kernel_xiaomi_sm6250 adsprpc.c) sizes the
+user-PD init_mem buffer to at least 3 MiB and SM7125 CDSP firmware
+returns AEE_EBADASID (0x80000453) when qurt_spawn_flags() fails. Raise
+the minimum init_mem size to 3 MiB and log the session SID, shell
+parameters, and allocated imem DMA address whenever INIT_CREATE fails.
+---
+ drivers/misc/fastrpc.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -1728,7 +1728,7 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
+ 		}
+ 	}
+ 
+-	memlen = ALIGN(max(INIT_FILELEN_MAX, (int)init.filelen * 4),
++	memlen = ALIGN(max(3 * 1024 * 1024, (int)init.filelen * 4),
+ 		       1024 * 1024);
+ 	err = fastrpc_buf_alloc(fl, fl->sctx->dev, memlen,
+ 				&imem);
+@@ -1780,6 +1780,10 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
+ 	return 0;
+ 
+ err_invoke:
++	dev_err(fl->sctx->dev,
++		"init_create failed: err=%#x sid=%d attrs=%#x filelen=%u filefd=%d imem=%#llx size=%llu\n",
++		(u32)err, fl->sctx->sid, init.attrs, init.filelen, init.filefd,
++		(unsigned long long)imem->dma_addr, (unsigned long long)imem->size);
+ 	fl->init_mem = NULL;
+ 	fastrpc_buf_free(imem);
+ err_alloc:
