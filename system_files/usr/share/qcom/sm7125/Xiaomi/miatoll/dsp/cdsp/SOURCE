@@ -5,5 +5,8 @@ sha256 = eb6089e19ded03719fb75fb6d4406b9b7822c84e3910c0aef224560b4ce122fb
 upstream = https://github.com/sm7125-mainline/firmware-xiaomi-miatoll
 license = proprietary
 
-The signed and unsigned CDSP FastRPC shells and benchmark skeleton were
-extracted from the same APK as the CDSP firmware in usr/lib/firmware.
+The signed and unsigned CDSP FastRPC shells and benchmark skeleton match
+CDSP.VT.2.3-00213-SM6150-1_20210916_081920, the same build as cdsp.mbn in
+usr/lib/firmware/qcom/sm7125/miatoll/. The APK above carried 00197 (2020)
+copies, so these three binaries were updated from the stock joyeuse dsp
+partition (CDSP.VT.2.3-00213-SM6150-1_20210916_081920).
