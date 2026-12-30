@@ -22,8 +22,10 @@ jobs:
             -O3 -Wall -Wextra -fshort-enums -G0 -ffreestanding -fPIC \
             -fno-stack-protector -shared -nostdlib -fuse-ld=lld \
             -Wl,-soname,libarmada_bench_skel.so \
+            -Wl,--hash-style=sysv -Wl,-Bsymbolic -Wl,-z,max-page-size=4096 \
+            -Wl,-T,tools/cdsp-bench/hexagon_skel.ld \
             -o out/libarmada_bench_skel.so tools/cdsp-bench/bench_dsp.c
-          llvm-readelf -h -d out/libarmada_bench_skel.so
+          llvm-readelf -h -l -d out/libarmada_bench_skel.so
           if llvm-readelf -d out/libarmada_bench_skel.so | grep -q 'NEEDED'; then
             echo "ERROR: freestanding V66 DSP skeleton must not carry NEEDED dependencies" >&2
             exit 1

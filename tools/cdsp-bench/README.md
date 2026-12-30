@@ -43,3 +43,9 @@ mode, or `dsp/cdsp/` in a `hexagonrpcd` root), then run `./armada-cdsp-bench`.
 
 SM7125 (Joyeuse and Curtana) uses Atoll CDSP context banks `0x1401` through
 `0x1408` with mask `0x20` and a `0x80000000-0xf7ffffff` IOVA ceiling.
+
+Link `libarmada_bench_skel.so` with `hexagon_skel.ld`, `--hash-style=sysv`,
+`-Bsymbolic`, `-z max-page-size=4096`, and `-fno-stack-protector` so the ELF
+and program headers sit in the first 4 KiB `PT_LOAD` segment (`off == va`).
+If an earlier failed unsigned spawn leaks a SID bit in QuRT, cycle
+`stop`/`start` on `/sys/class/remoteproc/remoteproc1/state` before retrying.
