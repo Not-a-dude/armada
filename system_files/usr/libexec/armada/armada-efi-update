@@ -161,9 +161,12 @@ for i in "${!sources[@]}"; do
 done
 
 # OpenABL 1.4+ starts BOOTAA64.EFI ahead of the BLS entries, so no other loader can stay.
-rm -f "${ESP}/EFI/BOOT/BOOTAA64.EFI" "${ESP}/EFI/BOOT/fbaa64.efi" "${ESP}/EFI/BOOT/BOOTAA64.CSV" \
-    "${ESP}/EFI/BOOT/grub.cfg" "${ESP}/EFI/BOOT/grubaa64.efi"
-rm -rf "${ESP}/EFI/fedora" "${ESP}/EFI/systemd" "${ESP}/EFI.disabled"
+# SM7125 devices boot via Das U-Boot, which needs EFI/BOOT/BOOTAA64.EFI.
+if ! grep -qaF 'qcom,sm7125' /sys/firmware/devicetree/base/compatible 2>/dev/null; then
+    rm -f "${ESP}/EFI/BOOT/BOOTAA64.EFI" "${ESP}/EFI/BOOT/fbaa64.efi" "${ESP}/EFI/BOOT/BOOTAA64.CSV" \
+        "${ESP}/EFI/BOOT/grub.cfg" "${ESP}/EFI/BOOT/grubaa64.efi"
+    rm -rf "${ESP}/EFI/fedora" "${ESP}/EFI/systemd" "${ESP}/EFI.disabled"
+fi
 for file in "${ESP}/loader/entries"/armada-*.conf; do
     [ ! -e "${file}" ] || [ -e "${work}/entries/${file##*/}" ] || rm -f "${file}"
 done
