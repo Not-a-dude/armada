@@ -85,7 +85,17 @@ for file in "${BOOTROOT}/loader/entries"/*.conf; do
     [ -f "${file}" ] || continue
     rollback=
     [ "${file}" = "${entry}" ] || rollback=' (Rollback)'
-    awk -v rollback="${rollback}" -v devicetree="${devicetree}" '
+    entry_linux=$(sed -n 's/^linux //p' "${file}" | head -1)
+    entry_devicetree=
+    if [ -n "${entry_linux}" ]; then
+        entry_dtbs=${BOOTROOT}$(dirname "${entry_linux#/boot}")/dtb/qcom
+        if [ -d "${entry_dtbs}" ] && entry_dtb=$(select_dtb "${entry_dtbs}"); then
+            entry_devicetree="${entry_linux#/boot}"
+            entry_devicetree="${entry_devicetree%/*}/dtb/qcom/${entry_dtb}"
+        fi
+    fi
+    [ -n "${entry_devicetree}" ] || entry_devicetree="${devicetree}"
+    awk -v rollback="${rollback}" -v devicetree="${entry_devicetree}" '
         /^title / { title = substr($0, 7); next }
         /^version / { version = substr($0, 9); next }
         /^fdtdir / { fdtdir = 1; next }
